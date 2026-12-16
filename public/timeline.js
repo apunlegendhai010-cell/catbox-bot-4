@@ -580,6 +580,11 @@
     const compact = Boolean(video.closest('.album-file'));
     const canPersist = !compact;
     const cleanups = [];
+    // Shared options object for passive pointer listeners. Must be declared
+    // before the first listener below: using it further down threw a TDZ
+    // ReferenceError ("Cannot access 'passive' before initialization") that
+    // aborted the whole enhancement silently inside the caller's try/catch.
+    const passive = { passive: true };
 
     function listen(target, type, handler, options) {
       target.addEventListener(type, handler, options);
@@ -3159,7 +3164,6 @@
     }
 
     // ---- Wiring ----
-    const passive = { passive: true };
     installPlayGuard();
     listen(video, 'loadedmetadata', onLoadedMetadata);
     listen(video, 'durationchange', onDurationChange);
