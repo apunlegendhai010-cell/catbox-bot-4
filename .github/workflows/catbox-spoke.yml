@@ -249,20 +249,74 @@ jobs:
           Set-Content -Path $serverLog -Value ''
           Set-Content -Path $serverErr -Value ''
 
+          # Child processes hold these files open for writing. Get-Content uses
+          # a read-only share and silently returns nothing on a locked file,
+          # which is why earlier failed runs printed no diagnostics at all.
+          # Open with FileShare.ReadWrite instead.
+          function Get-LogTail([string]$path, [int]$tail = 100) {
+            if (-not (Test-Path -LiteralPath $path)) { return @() }
+            try {
+              $fs = [System.IO.File]::Open($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+              try {
+                $sr = New-Object System.IO.StreamReader($fs)
+                $text = $sr.ReadToEnd()
+                $sr.Dispose()
+              } finally { $fs.Dispose() }
+              if (-not $text) { return @() }
+              $lines = @($text -split "`r?`n")
+              if ($lines.Count -gt 0 -and $lines[-1] -eq '') { $lines = @($lines | Select-Object -SkipLast 1) }
+              if ($lines.Count -gt $tail) { $lines = @($lines | Select-Object -Last $tail) }
+              return $lines
+            } catch { return @() }
+          }
+          function Show-Logs([string[]]$paths, [int]$tail = 100) {
+            foreach ($p in $paths) {
+              foreach ($line in (Get-LogTail -path $p -tail $tail)) { Write-Host $line }
+            }
+          }
+          # New bytes written to a log since $offset, so the 330-minute keep-alive
+          # loop streams output incrementally instead of re-reading the file.
+          function Read-LogChunk([string]$path, [long]$offset) {
+            if (-not (Test-Path -LiteralPath $path)) { return @{ Text = ''; Offset = $offset } }
+            try {
+              $fs = [System.IO.File]::Open($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+              try {
+                $len = $fs.Length
+                if ($len -le $offset) { return @{ Text = ''; Offset = $offset } }
+                [void]$fs.Seek($offset, [System.IO.SeekOrigin]::Begin)
+                $buf = New-Object byte[] ($len - $offset)
+                $read = 0
+                while ($read -lt $buf.Length) {
+                  $n = $fs.Read($buf, $read, $buf.Length - $read)
+                  if ($n -le 0) { break }
+                  $read += $n
+                }
+                $text = [System.Text.Encoding]::UTF8.GetString($buf, 0, $read)
+                return @{ Text = $text; Offset = ($offset + $read) }
+              } finally { $fs.Dispose() }
+            } catch { return @{ Text = ''; Offset = $offset } }
+          }
+
           $cloudflared = "$env:RUNNER_TEMP\cloudflared.exe"
 
           # A quick tunnel needs no named-tunnel token; its URL is random and
           # valid only for this session, so the hub learns it via heartbeat.
-          # trycloudflare fast-tunnel setup fails transiently (edge capacity,
-          # runner egress blips), so retry the whole tunnel start a few times
-          # before giving up the session.
+          # trycloudflare provisioning fails transiently and is rate-limited
+          # (HTTP 429 after a burst of starts): firing three attempts into the
+          # same 429 window killed the session, so back off exponentially with
+          # jitter over several minutes instead.
           $url = ''
           $tunnelProc = $null
-          $tunnelAttempts = 3
+          $tunnelAttempts = 8
+          $tunnelDeadline = (Get-Date).AddMinutes(12)
+          $retryDelay = 15
           for ($attempt = 1; $attempt -le $tunnelAttempts -and -not $url; $attempt++) {
+            if ((Get-Date) -ge $tunnelDeadline) { break }
             if ($attempt -gt 1) {
-              Write-Host "Quick tunnel attempt $attempt of $tunnelAttempts after a failed attempt..."
-              Start-Sleep -Seconds 5
+              $wait = $retryDelay + (Get-Random -Minimum 0 -Maximum 8)
+              Write-Host "Quick tunnel attempt $attempt of $tunnelAttempts in ${wait}s..."
+              Start-Sleep -Seconds $wait
+              $retryDelay = [Math]::Min($retryDelay * 2, 120)
             }
             $tunnelProc = Start-Process -FilePath $cloudflared `
               -ArgumentList @('tunnel', '--no-autoupdate', '--url', 'http://localhost:3000') `
@@ -271,27 +325,26 @@ jobs:
             foreach ($i in 1..60) {
               if ($tunnelProc.HasExited) {
                 Write-Warning "cloudflared exited before publishing a URL (attempt $attempt of $tunnelAttempts)"
-                Get-Content $tunnelLog, $tunnelErr -Tail 80 -ErrorAction SilentlyContinue
+                Show-Logs @($tunnelLog, $tunnelErr) 40
                 break
               }
-              $text = ((Get-Content $tunnelLog, $tunnelErr -Raw -ErrorAction SilentlyContinue) -join "`n")
+              $text = ((Get-LogTail -path $tunnelLog -tail 200) + (Get-LogTail -path $tunnelErr -tail 200)) -join "`n"
               $match = [regex]::Match($text, 'https://[a-z0-9][a-z0-9-]*\.trycloudflare\.com')
               if ($match.Success) { $url = $match.Value; break }
               Start-Sleep -Seconds 2
             }
-            if (-not $url -and $attempt -lt $tunnelAttempts) {
-              # Tear this attempt down and start clean: a half-alive
-              # cloudflared or stale log content must not leak into the next
-              # attempt (the redirect truncates, but reset the counters too).
-              Stop-Process -Id $tunnelProc.Id -Force -ErrorAction SilentlyContinue
-              [void]$tunnelProc.WaitForExit(5000)
+            if (-not $url) {
+              if ($attempt -lt $tunnelAttempts) {
+                Stop-Process -Id $tunnelProc.Id -Force -ErrorAction SilentlyContinue
+                [void]$tunnelProc.WaitForExit(5000)
+              }
               Set-Content -Path $tunnelLog -Value ''
               Set-Content -Path $tunnelErr -Value ''
             }
           }
           if (-not $url) {
-            Write-Error "::error::No quick tunnel URL appeared after $tunnelAttempts attempts"
-            Get-Content $tunnelLog, $tunnelErr -Tail 80 -ErrorAction SilentlyContinue
+            Write-Host "::error::No quick tunnel URL appeared after $tunnelAttempts attempts over 12 minutes"
+            Show-Logs @($tunnelLog, $tunnelErr) 100
             exit 1
           }
           $env:NODE_PUBLIC_URL = $url
@@ -303,34 +356,56 @@ jobs:
 
           try {
             # Readiness: local app AND registration in the hub's node registry.
+            # The hub keeps that registry in Supabase, whose host session rolls
+            # over roughly every 6 hours and takes a few minutes to boot. The
+            # old 180s gate killed healthy spokes during that window (their
+            # heartbeats simply had nowhere to land), so wait up to 15 minutes,
+            # report progress, and dump logs on failure.
             $ready = $false
-            $deadline = (Get-Date).AddSeconds(180)
+            $deadline = (Get-Date).AddMinutes(15)
+            $lastReport = [DateTime]::MinValue
             while ((Get-Date) -lt $deadline) {
               if ($serverProc.HasExited) {
-                Write-Error '::error::Spoke exited before becoming ready'
-                Get-Content $serverLog, $serverErr -Tail 100 -ErrorAction SilentlyContinue
+                Write-Host "::error::Spoke exited before becoming ready (exit code $($serverProc.ExitCode))"
+                Show-Logs @($serverLog, $serverErr) 150
                 exit 1
               }
               if ($tunnelProc.HasExited) {
-                Write-Error '::error::cloudflared exited before becoming ready'
-                Get-Content $tunnelLog, $tunnelErr -Tail 100 -ErrorAction SilentlyContinue
+                Write-Host "::error::cloudflared exited before becoming ready (exit code $($tunnelProc.ExitCode))"
+                Show-Logs @($tunnelLog, $tunnelErr) 150
                 exit 1
               }
+              $localCode = 0
+              $hubNote = 'local app not answering yet'
               try {
                 $local = Invoke-WebRequest -Uri 'http://localhost:3000/api/config' -UseBasicParsing -TimeoutSec 5 -SkipHttpErrorCheck
-                if ([int]$local.StatusCode -eq 200) {
+                $localCode = [int]$local.StatusCode
+              } catch { $localCode = 0 }
+              if ($localCode -eq 200) {
+                try {
                   $nodes = Invoke-RestMethod -Uri "$env:CONTROL_PLANE_URL/api/nodes" -TimeoutSec 10
                   $list = if ($nodes -and $nodes.nodes) { $nodes.nodes } else { @($nodes) }
+                  $registry = 'ok'
+                  if ($nodes -and ($nodes.PSObject.Properties.Name -contains 'registry')) { $registry = [string]$nodes.registry }
                   $found = @($list | Where-Object { $_.id -eq 'bot-4' -and $_.status -eq 'up' })
                   if ($found.Count -gt 0) { $ready = $true; break }
+                  $mine = @($list | Where-Object { $_.id -eq 'bot-4' })[0]
+                  $mineStatus = if ($mine) { [string]$mine.status } else { 'absent' }
+                  $hubNote = "registry=$registry node=$mineStatus"
+                } catch {
+                  $hubNote = "hub query failed: $($_.Exception.Message)"
                 }
-              } catch { } # Not ready yet.
+              }
+              if (((Get-Date) - $lastReport).TotalSeconds -ge 30) {
+                Write-Host "[$(Get-Date -Format 'HH:mm:ss')] waiting for hub registration: local=HTTP $localCode, $hubNote"
+                $lastReport = Get-Date
+              }
               Start-Sleep -Seconds 5
             }
             if (-not $ready) {
-              Write-Error '::error::Spoke did not register with the hub within 180s'
-              Get-Content $serverLog, $serverErr -Tail 100 -ErrorAction SilentlyContinue
-              Get-Content $tunnelLog, $tunnelErr -Tail 100 -ErrorAction SilentlyContinue
+              Write-Host '::error::Spoke did not register with the hub within 15 minutes'
+              Show-Logs @($serverLog, $serverErr) 150
+              Show-Logs @($tunnelLog, $tunnelErr) 150
               exit 1
             }
 
@@ -344,29 +419,25 @@ jobs:
             # Hold the session open. 330 min, below the 360 min job cap so a
             # healthy run always reaches SESSION_COMPLETE.
             $end = (Get-Date).AddMinutes(330)
-            $serverLines = 0
-            $tunnelLines = 0
+            $serverPos = 0
+            $tunnelPos = 0
             while ((Get-Date) -lt $end) {
               if ($serverProc.HasExited) {
-                Write-Error "::error::Spoke exited unexpectedly (exit code $($serverProc.ExitCode))"
-                Get-Content $serverLog, $serverErr -Tail 200 -ErrorAction SilentlyContinue
+                Write-Host "::error::Spoke exited unexpectedly (exit code $($serverProc.ExitCode))"
+                Show-Logs @($serverLog, $serverErr) 200
                 exit 1
               }
               if ($tunnelProc.HasExited) {
-                Write-Error "::error::cloudflared exited unexpectedly (exit code $($tunnelProc.ExitCode))"
-                Get-Content $tunnelLog, $tunnelErr -Tail 200 -ErrorAction SilentlyContinue
+                Write-Host "::error::cloudflared exited unexpectedly (exit code $($tunnelProc.ExitCode))"
+                Show-Logs @($tunnelLog, $tunnelErr) 200
                 exit 1
               }
-              $all = @(Get-Content $serverLog -ErrorAction SilentlyContinue)
-              if ($all.Count -gt $serverLines) {
-                $all[$serverLines..($all.Count - 1)] | ForEach-Object { Write-Host $_ }
-                $serverLines = $all.Count
-              }
-              $all = @(Get-Content $tunnelLog -ErrorAction SilentlyContinue)
-              if ($all.Count -gt $tunnelLines) {
-                $all[$tunnelLines..($all.Count - 1)] | ForEach-Object { Write-Host $_ }
-                $tunnelLines = $all.Count
-              }
+              $chunk = Read-LogChunk $serverLog $serverPos
+              $serverPos = $chunk.Offset
+              if ($chunk.Text) { $chunk.Text -split "`r?`n" | Where-Object { $_ -ne '' } | ForEach-Object { Write-Host $_ } }
+              $chunk = Read-LogChunk $tunnelLog $tunnelPos
+              $tunnelPos = $chunk.Offset
+              if ($chunk.Text) { $chunk.Text -split "`r?`n" | Where-Object { $_ -ne '' } | ForEach-Object { Write-Host $_ } }
               $code = 0
               try {
                 $probe = Invoke-WebRequest -Uri 'http://localhost:3000/api/config' -UseBasicParsing -TimeoutSec 10 -SkipHttpErrorCheck
@@ -380,6 +451,5 @@ jobs:
             Stop-Process -Id $tunnelProc.Id -Force -ErrorAction SilentlyContinue
             Stop-Process -Id $serverProc.Id -Force -ErrorAction SilentlyContinue
           }
-
 
 # Re-indexed after repository migration to apunlegendhai010-cell.

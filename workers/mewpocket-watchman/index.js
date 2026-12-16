@@ -48,7 +48,7 @@ const DEFAULTS = {
   REF: 'master',
   MIN_DISPATCH_INTERVAL_MS: '600000', // 10 min between dispatch attempts per service
   GH_BACKOFF_MS: '3600000',           // back off GitHub after auth/rate-limit errors
-  SPOKE_MIN_HEALTHY: '1',             // revive spokes when fewer than this are heartbeating
+  SPOKE_MIN_HEALTHY: '4',             // revive any dead spoke while fewer than this many are heartbeating (4 spoke repos)
   SPOKE_REPOS: '',                    // comma-separated "owner/repo" list; empty disables
   WORKFLOW_SPOKE: 'catbox-spoke.yml',
 };
@@ -131,9 +131,21 @@ async function activeRuns(env, repo, workflow) {
 }
 
 async function dispatchWorkflow(env, repo, workflow) {
+  // Resolve the repo's current default branch at dispatch time. A hardcoded
+  // REF breaks silently when a repo is migrated/renamed and its default
+  // branch changes: every dispatch then 422s ('No ref found for: master')
+  // and the service stays down no matter how many ticks fire (this exact
+  // failure kept Supabase down ~5h on 2026-12-16).
+  let ref = cfg(env).REF;
+  try {
+    const repoRes = await ghFetch(env, `/repos/${repo}`);
+    if (repoRes.status === 200 && repoRes.body && repoRes.body.default_branch) {
+      ref = repoRes.body.default_branch;
+    }
+  } catch { /* fall back to the configured REF */ }
   const res = await ghFetch(env, `/repos/${repo}/actions/workflows/${workflow}/dispatches`, {
     method: 'POST',
-    body: JSON.stringify({ ref: cfg(env).REF }),
+    body: JSON.stringify({ ref }),
   });
   return { ok: res.status === 204, status: res.status, error: res.body && res.body.message };
 }
@@ -269,28 +281,48 @@ async function tick(env) {
   const supabaseAvailable = sbRes.up || report.actions.some(a => a.startsWith('supabase: DISPATCHED') || a.startsWith('supabase: run already active'));
   report.actions.push(await ensureService(env, cfgOut, 'api', cfgOut.REPO_HUB, cfgOut.WORKFLOW_HUB, /* force */ !apiRes.up && supabaseAvailable));
 
-  // Spoke fleet: pure capacity recovery, only when the hub itself is alive.
-  if (cfgOut.speaks.length && apiRes.up) {
+  // Spoke fleet: pure capacity recovery, only when the hub AND its metadata
+  // backend are healthy. While Supabase restarts, the hub answers /api/nodes
+  // with HTTP 200 and registry:'unavailable' (nodes list empty). Treating
+  // that as "0 healthy spokes" dispatched a doomed session for every spoke
+  // exactly during the Supabase rollover (2026-12-16, three spokes killed by
+  // their readiness gate while heartbeats had nowhere to land).
+  if (cfgOut.speaks.length && apiRes.up && sbRes.up) {
     const nodesRes = await fetch(`${cfgOut.API_URL.replace(/\/api\/config$/, '')}/api/nodes`, {
       signal: AbortSignal.timeout(12_000), cache: 'no-store',
     }).catch(() => null);
-    let healthy = -1; // -1 = unknown: never dispatch on unknown
+    let nodes = null; // null = unknown: never dispatch on unknown
     if (nodesRes && nodesRes.ok) {
       const body = await nodesRes.json().catch(() => null);
-      const nodes = body && Array.isArray(body.nodes) ? body.nodes : [];
-      const now = Date.now();
-      healthy = nodes.filter(n => n.status === 'up'
-        && !n.draining
-        && now - (Number(n.lastHeartbeat) || 0) <= 90_000).length;
+      // Older hubs do not send the registry flag at all; missing means ok.
+      if (body && Array.isArray(body.nodes) && body.registry !== 'unavailable') nodes = body.nodes;
     }
+    const now = Date.now();
+    const nodeUp = n => Boolean(n) && n.status === 'up' && !n.draining
+      && now - (Number(n.lastHeartbeat) || 0) <= 90_000;
+    const healthy = nodes ? nodes.filter(nodeUp).length : -1;
     report.healthyNodes = healthy;
-    if (healthy >= 0 && healthy < Number(cfgOut.SPOKE_MIN_HEALTHY)) {
+    if (healthy < 0) {
+      report.actions.push('spokes: node registry unavailable — not dispatching');
+    } else if (healthy < Number(cfgOut.SPOKE_MIN_HEALTHY)) {
+      // Revive only the spokes whose node is actually down; healthy members
+      // are left alone even while the rest of the fleet needs recovery.
       for (const repo of cfgOut.speaks) {
+        const tail = repo.split('/').pop();
+        const match = /^catbox-bot-(\d+)$/.exec(tail);
+        const nodeId = match ? `bot-${match[1]}` : null;
+        const node = nodeId ? nodes.find(n => n.id === nodeId) : null;
+        if (nodeUp(node)) {
+          report.actions.push(`spoke:${repo}: node ${nodeId} healthy — nothing to do`);
+          continue;
+        }
         report.actions.push(await ensureService(env, cfgOut, `spoke:${repo}`, repo, cfgOut.WORKFLOW_SPOKE, true));
       }
-    } else if (healthy >= 0) {
+    } else {
       report.actions.push(`spokes: ${healthy} healthy node(s) — fleet ok`);
     }
+  } else if (cfgOut.speaks.length && apiRes.up && !sbRes.up) {
+    report.actions.push('spokes: supabase unhealthy — skipping spoke recovery');
   }
 
   return report;
