@@ -253,24 +253,44 @@ jobs:
 
           # A quick tunnel needs no named-tunnel token; its URL is random and
           # valid only for this session, so the hub learns it via heartbeat.
-          $tunnelProc = Start-Process -FilePath $cloudflared `
-            -ArgumentList @('tunnel', '--no-autoupdate', '--url', 'http://localhost:3000') `
-            -PassThru -RedirectStandardOutput $tunnelLog -RedirectStandardError $tunnelErr
-
+          # trycloudflare fast-tunnel setup fails transiently (edge capacity,
+          # runner egress blips), so retry the whole tunnel start a few times
+          # before giving up the session.
           $url = ''
-          foreach ($i in 1..60) {
-            if ($tunnelProc.HasExited) {
-              Write-Error '::error::cloudflared exited before publishing a URL'
-              Get-Content $tunnelLog, $tunnelErr -Tail 80 -ErrorAction SilentlyContinue
-              exit 1
+          $tunnelProc = $null
+          $tunnelAttempts = 3
+          for ($attempt = 1; $attempt -le $tunnelAttempts -and -not $url; $attempt++) {
+            if ($attempt -gt 1) {
+              Write-Host "Quick tunnel attempt $attempt of $tunnelAttempts after a failed attempt..."
+              Start-Sleep -Seconds 5
             }
-            $text = ((Get-Content $tunnelLog, $tunnelErr -Raw -ErrorAction SilentlyContinue) -join "`n")
-            $match = [regex]::Match($text, 'https://[a-z0-9][a-z0-9-]*\.trycloudflare\.com')
-            if ($match.Success) { $url = $match.Value; break }
-            Start-Sleep -Seconds 2
+            $tunnelProc = Start-Process -FilePath $cloudflared `
+              -ArgumentList @('tunnel', '--no-autoupdate', '--url', 'http://localhost:3000') `
+              -PassThru -RedirectStandardOutput $tunnelLog -RedirectStandardError $tunnelErr
+
+            foreach ($i in 1..60) {
+              if ($tunnelProc.HasExited) {
+                Write-Warning "cloudflared exited before publishing a URL (attempt $attempt of $tunnelAttempts)"
+                Get-Content $tunnelLog, $tunnelErr -Tail 80 -ErrorAction SilentlyContinue
+                break
+              }
+              $text = ((Get-Content $tunnelLog, $tunnelErr -Raw -ErrorAction SilentlyContinue) -join "`n")
+              $match = [regex]::Match($text, 'https://[a-z0-9][a-z0-9-]*\.trycloudflare\.com')
+              if ($match.Success) { $url = $match.Value; break }
+              Start-Sleep -Seconds 2
+            }
+            if (-not $url -and $attempt -lt $tunnelAttempts) {
+              # Tear this attempt down and start clean: a half-alive
+              # cloudflared or stale log content must not leak into the next
+              # attempt (the redirect truncates, but reset the counters too).
+              Stop-Process -Id $tunnelProc.Id -Force -ErrorAction SilentlyContinue
+              [void]$tunnelProc.WaitForExit(5000)
+              Set-Content -Path $tunnelLog -Value ''
+              Set-Content -Path $tunnelErr -Value ''
+            }
           }
           if (-not $url) {
-            Write-Error '::error::No quick tunnel URL appeared within 120s'
+            Write-Error "::error::No quick tunnel URL appeared after $tunnelAttempts attempts"
             Get-Content $tunnelLog, $tunnelErr -Tail 80 -ErrorAction SilentlyContinue
             exit 1
           }
@@ -362,4 +382,4 @@ jobs:
           }
 
 
-# Re-indexed after repository migration to iamoxyg3nnn-cloud.
+# Re-indexed after repository migration to apunlegendhai010-cell.
