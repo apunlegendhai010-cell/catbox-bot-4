@@ -20,17 +20,30 @@
   if (window.MewTimeline && window.MewTimeline.__mewpocket) return;
 
   const STORAGE_PREFIX = 'mwp.timeline.v1:';
+  const LOOP_PREFIX = 'mwp.loop.v1:';
+  const PREVIEW_DB = 'mwp-timeline-previews-v1';
   const MIN_DURATION = 15;     // shorter clips are not worth resuming
   const MIN_RESUME = 8;        // don't prompt for the first few seconds
   const MIN_REMAINING = 10;    // nor when only the credits are left
   const PREVIEW_W = 320;
   const PREVIEW_H = 180;
   const MAX_PREVIEWS = 28;
+  const MAX_STORED_PREVIEWS = 240;
   const SAVE_EVERY_MS = 2000;
   const LOOP_MIN = 0.3;         // shortest selectable loop (seconds)
   const LOOP_DEFAULT = 5;       // section created by a quick double-click on Loop
+  const LOOP_RATES = [0.5, 0.75, 1];
+  const ZOOM_MAX_FACTOR = 160;  // deepest timeline zoom (total / span)
+  const PREVIEW_DEBOUNCE_MS = 80;
 
   const containerControllers = new WeakMap();
+  const standaloneControllers = new Set();
+  let lastStandaloneController = null;
+  let globalKeysInstalled = false;
+  let deepLinkConsumed = false;
+  let uiCounter = 0;
+  const coarsePointer = typeof window.matchMedia === 'function'
+    ? window.matchMedia('(pointer: coarse)') : null;
 
   // ---------------------------------------------------------------------
   // Small helpers
@@ -52,6 +65,251 @@
     return hours > 0
       ? hours + ':' + pad2(minutes) + ':' + pad2(seconds)
       : minutes + ':' + pad2(seconds);
+  }
+
+  // Compact human duration for loop lengths, speed/zoom labels and buffer
+  // readouts: "0.5s", "10s", "1:05".
+  function formatSpanDuration(value) {
+    const seconds = Math.max(0, Number(value) || 0);
+    if (seconds >= 60) return formatTime(Math.round(seconds));
+    if (seconds > 0 && seconds < 10) {
+      const rounded = Math.round(seconds * 10) / 10;
+      return (Math.abs(rounded - Math.round(rounded)) < 0.05 ? String(Math.round(rounded)) : rounded.toFixed(1)) + 's';
+    }
+    return Math.round(seconds) + 's';
+  }
+
+  function formatRate(value) {
+    const rate = Math.max(0.01, Number(value) || 1);
+    return (Math.round(rate * 100) / 100) + '×';
+  }
+
+  function formatParamSeconds(value) {
+    const rounded = Math.round(Math.max(0, Number(value) || 0) * 10) / 10;
+    return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+  }
+
+  // Deep-link time values: "83", "83.5", "1:23", "1:02:03", "1h2m3s", "1m23s".
+  function parseTimeParam(raw) {
+    if (raw == null) return null;
+    const text = String(raw).trim().toLowerCase();
+    if (!text) return null;
+    if (/^\d+(?::\d{1,2}){1,2}(?:\.\d+)?$/.test(text)) {
+      const parts = text.split(':');
+      let seconds = 0;
+      for (let i = 0; i < parts.length; i++) seconds = seconds * 60 + Number(parts[i]);
+      return Number.isFinite(seconds) && seconds >= 0 ? seconds : null;
+    }
+    if (/^\d+(?:\.\d+)?$/.test(text)) {
+      const number = Number(text);
+      return Number.isFinite(number) && number >= 0 ? number : null;
+    }
+    const match = /^(?:(\d+(?:\.\d+)?)h)?(?:(\d+(?:\.\d+)?)m)?(?:(\d+(?:\.\d+)?)s)?$/.exec(text);
+    if (!match || (!match[1] && !match[2] && !match[3])) return null;
+    const seconds = Number(match[1] || 0) * 3600 + Number(match[2] || 0) * 60 + Number(match[3] || 0);
+    return Number.isFinite(seconds) && seconds >= 0 ? seconds : null;
+  }
+
+  function readDeepLinkParams() {
+    let search = '';
+    try { search = String(window.location.search || ''); } catch { search = ''; }
+    if (!search) return { present: false, t: null, loop: null };
+    let params;
+    try { params = new URLSearchParams(search); } catch { return { present: false, t: null, loop: null }; }
+    const hasT = params.has('t');
+    const hasLoop = params.has('loop');
+    if (!hasT && !hasLoop) return { present: false, t: null, loop: null };
+    const t = hasT ? parseTimeParam(params.get('t')) : null;
+    let loop = null;
+    if (hasLoop) {
+      const raw = String(params.get('loop') || '');
+      const parts = raw.split(/[,;~-]/);
+      if (parts.length === 2) {
+        const a = parseTimeParam(parts[0]);
+        const b = parseTimeParam(parts[1]);
+        if (a !== null && b !== null) {
+          const start = Math.min(a, b);
+          const end = Math.max(a, b);
+          if (end - start >= LOOP_MIN) loop = { start, end };
+        }
+      }
+    }
+    return { present: true, t, loop };
+  }
+
+  function normalizeLoopRange(start, end, total) {
+    if (!total || total < LOOP_MIN) return null;
+    let a = Number(start);
+    let b = Number(end);
+    if (!Number.isFinite(a) || !Number.isFinite(b)) return null;
+    a = clamp(a, 0, total);
+    b = clamp(b, 0, total);
+    if (b < a) { const swap = a; a = b; b = swap; }
+    const minGap = Math.min(LOOP_MIN, total);
+    if (a >= total - 0.01) return null;
+    if (b - a < minGap) {
+      if (a + minGap <= total) b = a + minGap;
+      else { b = total; a = Math.max(0, b - minGap); }
+    }
+    return b - a > 0.01 ? { start: a, end: b } : null;
+  }
+
+  // ---------------------------------------------------------------------
+  // ---------------------------------------------------------------------
+  // Persistent hover-frame cache (IndexedDB blobs, one small object store).
+  // Every failure path is silent: previews simply fall back to the probe.
+  // ---------------------------------------------------------------------
+  let previewDbPromise = null;
+  let previewDbDisabled = false;
+
+  function openPreviewDb() {
+    if (previewDbDisabled) return Promise.resolve(null);
+    if (previewDbPromise) return previewDbPromise;
+    if (typeof indexedDB === 'undefined') {
+      previewDbDisabled = true;
+      return Promise.resolve(null);
+    }
+    previewDbPromise = new Promise(resolve => {
+      let request;
+      try { request = indexedDB.open(PREVIEW_DB, 1); } catch { previewDbDisabled = true; resolve(null); return; }
+      request.onupgradeneeded = () => {
+        try {
+          const db = request.result;
+          if (!db.objectStoreNames.contains('frames')) {
+            const store = db.createObjectStore('frames', { keyPath: 'id' });
+            try { store.createIndex('updated', 'updated', { unique: false }); } catch { /* optional */ }
+          }
+        } catch { /* upgrade raced */ }
+      };
+      request.onsuccess = () => resolve(request.result || null);
+      request.onerror = () => { previewDbDisabled = true; resolve(null); };
+      request.onblocked = () => resolve(null);
+    });
+    return previewDbPromise;
+  }
+
+  function previewDbKey(source, key) {
+    return String(source || '') + '\u0000' + String(key || '');
+  }
+
+  function blobToPreviewCanvas(blob) {
+    if (typeof createImageBitmap === 'function') {
+      return createImageBitmap(blob).then(bitmap => {
+        const canvas = document.createElement('canvas');
+        canvas.width = PREVIEW_W;
+        canvas.height = PREVIEW_H;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) throw new Error('preview canvas unavailable');
+        ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+        try { if (typeof bitmap.close === 'function') bitmap.close(); } catch { /* ignored */ }
+        return canvas;
+      });
+    }
+    return new Promise((resolve, reject) => {
+      let url = '';
+      try { url = URL.createObjectURL(blob); } catch { reject(new Error('preview blob unavailable')); return; }
+      const image = new Image();
+      image.onload = () => {
+        try {
+          const canvas = document.createElement('canvas');
+          canvas.width = PREVIEW_W;
+          canvas.height = PREVIEW_H;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) throw new Error('preview canvas unavailable');
+          ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+          resolve(canvas);
+        } catch (error) {
+          reject(error);
+        } finally {
+          try { URL.revokeObjectURL(url); } catch { /* ignored */ }
+        }
+      };
+      image.onerror = () => {
+        try { URL.revokeObjectURL(url); } catch { /* ignored */ }
+        reject(new Error('preview blob decode failed'));
+      };
+      image.src = url;
+    });
+  }
+
+  function readStoredPreview(source, key) {
+    if (previewDbDisabled || !source || !key) return Promise.resolve(null);
+    return openPreviewDb().then(db => {
+      if (!db) return null;
+      return new Promise(resolve => {
+        try {
+          const tx = db.transaction('frames', 'readonly');
+          const request = tx.objectStore('frames').get(previewDbKey(source, key));
+          request.onsuccess = () => {
+            const record = request.result;
+            if (!record || !record.blob) { resolve(null); return; }
+            blobToPreviewCanvas(record.blob).then(resolve).catch(() => resolve(null));
+          };
+          request.onerror = () => resolve(null);
+          tx.onerror = () => resolve(null);
+        } catch { resolve(null); }
+      });
+    }).catch(() => null);
+  }
+
+  function canvasToBlob(canvas) {
+    return new Promise((resolve) => {
+      try {
+        if (!canvas || typeof canvas.toBlob !== 'function') { resolve(null); return; }
+        canvas.toBlob(blob => resolve(blob || null), 'image/jpeg', 0.72);
+      } catch { resolve(null); }
+    });
+  }
+
+  function pruneStoredPreviews() {
+    return openPreviewDb().then(db => {
+      if (!db) return;
+      try {
+        const tx = db.transaction('frames', 'readwrite');
+        const store = tx.objectStore('frames');
+        const countRequest = store.count();
+        countRequest.onsuccess = () => {
+          let remove = countRequest.result - MAX_STORED_PREVIEWS;
+          if (remove <= 0) return;
+          try {
+            const index = store.index('updated');
+            const cursorRequest = index.openCursor();
+            cursorRequest.onsuccess = () => {
+              const cursor = cursorRequest.result;
+              if (!cursor || remove <= 0) return;
+              cursor.delete();
+              remove--;
+              cursor.continue();
+            };
+          } catch { /* index unavailable */ }
+        };
+      } catch { /* ignore quota or closed handles */ }
+    }).catch(() => {});
+  }
+
+  function writeStoredPreview(source, key, canvas) {
+    if (previewDbDisabled || !source || !key) return;
+    canvasToBlob(canvas).then(blob => {
+      if (!blob) return;
+      return openPreviewDb().then(db => {
+        if (!db) return;
+        return new Promise(resolve => {
+          try {
+            const tx = db.transaction('frames', 'readwrite');
+            tx.objectStore('frames').put({
+              id: previewDbKey(source, key),
+              source,
+              key,
+              blob,
+              updated: Date.now()
+            });
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => resolve();
+            tx.onabort = () => resolve();
+          } catch { resolve(); }
+        });
+      }).then(() => pruneStoredPreviews()).catch(() => {});
+    }).catch(() => {});
   }
 
   function make(tag, className) {
@@ -351,14 +609,22 @@
       + '" height="' + PREVIEW_H + '"></canvas></div>'
       + '<div class="mwp-tl__pv-info"><span class="mwp-tl__pv-time">0:00</span>'
       + '<span class="mwp-tl__pv-delta" hidden></span>'
-      + '<span class="mwp-tl__pv-chapter" hidden></span></div>';
+      + '<span class="mwp-tl__pv-chapter" hidden></span></div>'
+      + '<span class="mwp-tl__pv-buffer" hidden></span>';
     const pvCanvas = preview.querySelector('.mwp-tl__pv-canvas');
     const pvTime = preview.querySelector('.mwp-tl__pv-time');
     const pvDelta = preview.querySelector('.mwp-tl__pv-delta');
     const pvChapter = preview.querySelector('.mwp-tl__pv-chapter');
+    const pvBuffer = preview.querySelector('.mwp-tl__pv-buffer');
     let pvCtx = null;
     try { pvCtx = pvCanvas.getContext('2d'); } catch { pvCtx = null; }
     progress.appendChild(preview);
+
+    // ---- DOM: draggable A-B loop band (sits below chapters, above the input) ----
+    const loopBand = make('div', 'mwp-tl__loop-band');
+    loopBand.hidden = true;
+    loopBand.setAttribute('aria-hidden', 'true');
+    progress.insertBefore(loopBand, preview.nextSibling);
 
     // ---- DOM: chapter markers ----
     const chaptersBox = make('div', 'mwp-tl__chapters');
@@ -383,25 +649,61 @@
       loopLayer.appendChild(handle);
     });
     progress.appendChild(loopLayer);
+    // Wide hit zone that splits tightly packed A/B handles at the midpoint.
+    const loopHit = make('div', 'mwp-tl__loop-hit');
+    loopHit.hidden = true;
+    loopHit.setAttribute('aria-hidden', 'true');
+    loopLayer.appendChild(loopHit);
     const loopTip = make('div', 'mwp-tl__loop-tip');
     loopTip.setAttribute('aria-hidden', 'true');
     loopTip.hidden = true;
     progress.appendChild(loopTip);
 
-    // ---- DOM: loop button in the control bar ----
+    // ---- DOM: zoom readout / reset ----
+    const zoomPill = make('button', 'mwp-tl__zoom');
+    zoomPill.type = 'button';
+    zoomPill.hidden = true;
+    zoomPill.setAttribute('aria-label', 'Reset timeline zoom');
+    zoomPill.innerHTML = '<span class="mwp-tl__zoom-text"></span><span class="mwp-tl__zoom-reset" aria-hidden="true">Reset</span>';
+    const zoomText = zoomPill.querySelector('.mwp-tl__zoom-text');
+    progress.appendChild(zoomPill);
+
+    // ---- DOM: custom control-bar buttons (copy link, loop, loop speed) ----
+    let linkButton = null;
     let loopButton = null;
+    let speedButton = null;
     const controls = container.querySelector('.plyr__controls');
     if (controls) {
+      const settingsButton = controls.querySelector(':scope > [data-plyr="settings"]');
+      const placeControl = button => {
+        if (settingsButton) controls.insertBefore(button, settingsButton);
+        else controls.appendChild(button);
+      };
+      if (canPersist) {
+        linkButton = make('button', 'plyr__control plyr__controls__item mwp-tl-linkbtn');
+        linkButton.type = 'button';
+        linkButton.setAttribute('aria-label', 'Copy link at current time');
+        linkButton.title = 'Copy link at current time';
+        linkButton.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" '
+          + 'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">'
+          + '<path d="M10 13a5 5 0 0 0 7.07 0l2.12-2.12a5 5 0 0 0-7.07-7.07L10.9 5.03"/>'
+          + '<path d="M14 11a5 5 0 0 0-7.07 0L4.81 13.12a5 5 0 0 0 7.07 7.07l1.22-1.22"/></svg>';
+        placeControl(linkButton);
+      }
       loopButton = make('button', 'plyr__control plyr__controls__item mwp-tl-loopbtn');
       loopButton.type = 'button';
       loopButton.setAttribute('aria-pressed', 'false');
       loopButton.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" '
         + 'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">'
         + '<path d="M17 2l4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/>'
-        + '<path d="M7 22l-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/></svg>';
-      const settingsButton = controls.querySelector(':scope > [data-plyr="settings"]');
-      if (settingsButton) controls.insertBefore(loopButton, settingsButton);
-      else controls.appendChild(loopButton);
+        + '<path d="M7 22l-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/></svg>'
+        + '<span class="mwp-tl-loopbtn__time" aria-hidden="true" hidden></span>';
+      placeControl(loopButton);
+      speedButton = make('button', 'plyr__control plyr__controls__item mwp-tl-speedbtn');
+      speedButton.type = 'button';
+      speedButton.hidden = true;
+      speedButton.innerHTML = '<span class="mwp-tl-speedbtn__label" aria-hidden="true">1×</span>';
+      placeControl(speedButton);
     }
 
     // ---- DOM: resume pill (standalone players only) ----
@@ -445,6 +747,65 @@
       }, duration || 3600);
     }
 
+    // ---- DOM: buffering status, autoplay-blocked prompt, shortcut sheet ----
+    const statusChip = make('div', 'mwp-tl__status');
+    statusChip.setAttribute('role', 'status');
+    statusChip.setAttribute('aria-live', 'polite');
+    statusChip.hidden = true;
+    container.appendChild(statusChip);
+
+    let autoplayPrompt = null;
+    let autoplayPlayButton = null;
+    if (canPersist) {
+      autoplayPrompt = make('div', 'mwp-tl-autoplay');
+      autoplayPrompt.setAttribute('role', 'alert');
+      autoplayPrompt.hidden = true;
+      autoplayPrompt.innerHTML = '<span class="mwp-tl-autoplay__text">Autoplay was blocked by your browser.</span>'
+        + '<button type="button" class="mwp-tl-autoplay__play">Play</button>';
+      container.appendChild(autoplayPrompt);
+      autoplayPlayButton = autoplayPrompt.querySelector('.mwp-tl-autoplay__play');
+    }
+
+    uiCounter++;
+    const shortcutTitleId = 'mwp-tl-shortcuts-title-' + uiCounter;
+    const shortcutRow = (keys, label) => '<div class="mwp-tl-shortcuts__row"><span class="mwp-tl-shortcuts__keys">'
+      + keys.map(key => '<kbd>' + key + '</kbd>').join('') + '</span><span class="mwp-tl-shortcuts__label">' + label + '</span></div>';
+    const shortcutsOverlay = make('div', 'mwp-tl-shortcuts');
+    shortcutsOverlay.setAttribute('role', 'dialog');
+    shortcutsOverlay.setAttribute('aria-modal', 'true');
+    shortcutsOverlay.setAttribute('aria-labelledby', shortcutTitleId);
+    shortcutsOverlay.hidden = true;
+    shortcutsOverlay.innerHTML = '<div class="mwp-tl-shortcuts__panel">'
+      + '<div class="mwp-tl-shortcuts__head"><h2 class="mwp-tl-shortcuts__title" id="' + shortcutTitleId + '">Keyboard shortcuts</h2>'
+      + '<button type="button" class="mwp-tl-shortcuts__close" aria-label="Close keyboard shortcuts">'
+      + '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>'
+      + '<div class="mwp-tl-shortcuts__grid">'
+      + shortcutRow(['Space', 'K'], 'Play / pause')
+      + shortcutRow(['J', 'L'], 'Back / forward 10s')
+      + shortcutRow(['Shift', '←/→'], 'Nudge 1s')
+      + shortcutRow([',', '.'], 'Frame step while paused')
+      + shortcutRow(['PgUp', 'PgDn'], 'Back / forward 30s')
+      + shortcutRow(['Home', 'End'], 'Start / end')
+      + shortcutRow(['A', 'I'], 'Set loop start')
+      + shortcutRow(['B', 'O'], 'Set loop end')
+      + shortcutRow(['X'], 'Clear loop')
+      + shortcutRow(['M'], 'Mute')
+      + shortcutRow(['F'], 'Fullscreen')
+      + shortcutRow(['C'], 'Captions')
+      + shortcutRow(['↑', '↓'], 'Volume')
+      + shortcutRow(['0–9'], 'Jump to 0%–90%')
+      + shortcutRow(['?'], 'Show / hide this sheet')
+      + shortcutRow(['Esc'], 'Close this sheet / exit fullscreen')
+      + '</div>'
+      + '<div class="mwp-tl-shortcuts__foot">'
+      + '<button type="button" class="mwp-tl-shortcuts__copy">Copy link at 0:00</button>'
+      + '<button type="button" class="mwp-tl-shortcuts__done">Done</button>'
+      + '</div></div>';
+    container.appendChild(shortcutsOverlay);
+    const shortcutsCloseButton = shortcutsOverlay.querySelector('.mwp-tl-shortcuts__close');
+    const shortcutsDoneButton = shortcutsOverlay.querySelector('.mwp-tl-shortcuts__done');
+    const shortcutsCopyButton = shortcutsOverlay.querySelector('.mwp-tl-shortcuts__copy');
+
     // ---- State ----
     let destroyed = false;
     let duration = 0;
@@ -466,8 +827,21 @@
     let loop = null;
     let loopArmed = null;
     let loopDragging = null;
+    let loopBandDrag = null;
     let loopTipFor = null;
     let rafLoop = 0;
+    let loopRate = 1;              // practice speed applied while a loop is active
+    let appliedLoopRate = false;   // true when playbackRate is currently ours
+    let baselineRate = 1;          // rate to restore when the loop is cleared
+    let expectedRate = null;       // value we are currently assigning to playbackRate
+    let loopNeedsRestore = false;
+
+    // Zoom / view window: the rail shows [viewStart, viewEnd] of the media.
+    // The native range's min/max become those percentages so Plyr keeps
+    // driving it; a capture-phase input listener corrects Plyr's seek math.
+    let viewStart = 0;
+    let viewEnd = 0;
+    let pinch = null;
 
     // Hover state
     let hoverVisible = false;
@@ -482,12 +856,179 @@
     let previewSource = '';
     let previewsDisabled = false;
     let generation = 0;
-    let inFlight = null;
+    let captureTimer = 0;
+    let activeRequest = null;
+    let activeStage = '';
     const previewCache = new Map();
+
+    // Overlay / status / autoplay state
+    let shortcutsOpen = false;
+    let shortcutsPrevFocus = null;
+    let copyFeedbackTimer = 0;
+    let bufferingTimer = 0;
+    let originalPlay = null;
+    let wrappedPlay = null;
+    let hadOwnPlay = false;
+    let previousOwnPlay = null;
+
+    // ---- Zoom / view helpers ----
+    function zoomLabel(factor) {
+      if (!(factor > 1.04)) return '1×';
+      if (factor < 10) return (Math.round(factor * 10) / 10).toString().replace(/\.0$/, '') + '×';
+      return Math.round(factor) + '×';
+    }
+
+    function zoomFactor() {
+      const total = duration || mediaDuration(video);
+      const span = viewEnd - viewStart;
+      if (!(total > 0) || !(span > 0)) return 1;
+      return Math.max(1, total / span);
+    }
+
+    function ratioToTime(ratio) {
+      const total = duration || mediaDuration(video);
+      if (!(total > 0)) return 0;
+      const span = viewEnd > viewStart ? viewEnd - viewStart : total;
+      return clamp(viewStart + clamp(Number(ratio) || 0, 0, 1) * span, 0, total);
+    }
+
+    function timeToRatio(time) {
+      const total = duration || mediaDuration(video);
+      const span = viewEnd - viewStart;
+      if (!(total > 0) || !(span > 0)) return 0;
+      return clamp((Number(time) - viewStart) / span, 0, 1);
+    }
+
+    function clampView() {
+      const total = duration || mediaDuration(video);
+      if (!(total > 0)) { viewStart = 0; viewEnd = 0; return; }
+      const minSpan = Math.min(total, total / ZOOM_MAX_FACTOR);
+      let span = viewEnd - viewStart;
+      if (!(span > 0)) { viewStart = 0; viewEnd = total; return; }
+      if (span < minSpan) span = minSpan;
+      if (span >= total - 0.0001) { viewStart = 0; viewEnd = total; return; }
+      viewStart = clamp(viewStart, 0, total - span);
+      viewEnd = viewStart + span;
+    }
+
+    // Keep Plyr's seek range honest: min/max are the visible slice's
+    // percentages of the whole duration, value stays absolute percent.
+    function syncInputRange() {
+      const total = duration || mediaDuration(video);
+      if (!(total > 0)) { input.min = '0'; input.max = '100'; return; }
+      const min = clamp(viewStart / total * 100, 0, 100);
+      const max = clamp(viewEnd / total * 100, 0, 100);
+      input.min = min.toFixed(4);
+      input.max = Math.max(min + 0.01, max).toFixed(4);
+      const time = clamp(Number(video.currentTime) || 0, 0, total);
+      const value = clamp(time / total * 100, Number(input.min), Number(input.max));
+      input.value = String(value);
+    }
+
+    function renderZoomPill() {
+      if (!zoomPill) return;
+      const factor = zoomFactor();
+      const zoomed = factor > 1.04;
+      if (zoomPill.hidden === zoomed) zoomPill.hidden = !zoomed;
+      zoomPill.classList.toggle('is-zoomed', zoomed);
+      if (zoomed) {
+        const label = zoomLabel(factor);
+        if (zoomText.textContent !== label) zoomText.textContent = label;
+        zoomPill.setAttribute('aria-label', 'Timeline zoom ' + label + '. Reset zoom');
+        zoomPill.title = 'Timeline zoom ' + label + ' — click to reset (Ctrl + wheel or pinch to zoom)';
+      } else {
+        zoomText.textContent = '';
+        zoomPill.removeAttribute('title');
+      }
+    }
+
+    function applyView() {
+      clampView();
+      syncInputRange();
+      renderZoomPill();
+      renderFills();
+      renderChapters();
+      renderLoop();
+      if (hoverVisible) setHover(hoverRatio);
+    }
+
+    function resetView() {
+      const total = duration || mediaDuration(video);
+      viewStart = 0;
+      viewEnd = total;
+      applyView();
+    }
+
+    function setZoomWithRatio(factor, anchorTime, anchorRatio) {
+      const total = duration || mediaDuration(video);
+      if (!(total > 0)) return;
+      let wanted = clamp(Number(factor) || 1, 1, ZOOM_MAX_FACTOR);
+      if (wanted < 1.04) wanted = 1;
+      const span = total / wanted;
+      const anchor = clamp(Number(anchorTime) || 0, 0, total);
+      const ratio = clamp(Number(anchorRatio) || 0, 0, 1);
+      if (wanted <= 1.0001 || span >= total - 0.0001) {
+        viewStart = 0;
+        viewEnd = total;
+        applyView();
+        return;
+      }
+      const nextStart = clamp(anchor - ratio * span, 0, total - span);
+      viewStart = nextStart;
+      viewEnd = nextStart + span;
+      applyView();
+    }
+
+    function setZoomFactor(factor, anchorTime) {
+      const total = duration || mediaDuration(video);
+      if (!(total > 0)) return;
+      const anchor = Number.isFinite(anchorTime)
+        ? clamp(anchorTime, 0, total)
+        : clamp(Number(video.currentTime) || 0, 0, total);
+      const currentSpan = viewEnd - viewStart;
+      const anchorRatio = currentSpan > 0 ? clamp((anchor - viewStart) / currentSpan, 0, 1) : 0.5;
+      setZoomWithRatio(factor, anchor, anchorRatio);
+    }
+
+    // Called while playing / after seeks: pan the window when the playhead
+    // leaves the visible slice so playback never runs "off screen".
+    function ensureTimeInView(time) {
+      const total = duration || mediaDuration(video);
+      const span = viewEnd - viewStart;
+      if (!(total > 0) || !(span > 0) || span >= total - 0.0001) return false;
+      const t = clamp(Number(time) || 0, 0, total);
+      if (t >= viewStart && t <= viewEnd - Math.min(0.2, span * 0.02)) return false;
+      let nextStart;
+      if (t > viewEnd) nextStart = t - span * 0.08;
+      else nextStart = t - span * 0.5;
+      nextStart = clamp(nextStart, 0, total - span);
+      viewStart = nextStart;
+      viewEnd = nextStart + span;
+      applyView();
+      return true;
+    }
+
+    function bufferedAheadAt(time) {
+      let best = 0;
+      try {
+        const buffered = video.buffered;
+        const limit = Math.min(buffered.length, 120);
+        const t = Number(time) || 0;
+        for (let i = 0; i < limit; i++) {
+          const start = buffered.start(i);
+          const end = buffered.end(i);
+          if (end < t - 0.25) continue;
+          const ahead = end - Math.max(t, start);
+          if (ahead > best) best = ahead;
+        }
+      } catch { /* no buffered ranges yet */ }
+      return Math.max(0, best);
+    }
 
     // ---- Fills ----
     function replaceSegments(layer, ranges, total, className) {
-      let signature = '';
+      const viewSig = Math.round(viewStart * 100) + '-' + Math.round(viewEnd * 100);
+      let signature = viewSig + '|';
       for (let i = 0; i < ranges.length; i++) {
         signature += Math.round(ranges[i][0] / total * 10000) + ':' + Math.round(ranges[i][1] / total * 10000) + ';';
       }
@@ -498,13 +1039,36 @@
         const start = clamp(ranges[i][0], 0, total);
         const end = clamp(ranges[i][1], 0, total);
         if (end - start <= 0.01) continue;
+        const left = timeToRatio(start) * 100;
+        const right = timeToRatio(end) * 100;
+        if (right - left <= 0.001) continue;
         const segment = make('span', className);
-        segment.style.left = (start / total * 100).toFixed(3) + '%';
-        segment.style.width = Math.max(0.35, (end - start) / total * 100).toFixed(3) + '%';
+        segment.style.left = left.toFixed(3) + '%';
+        segment.style.width = Math.max(0.35, right - left).toFixed(3) + '%';
         fragment.appendChild(segment);
       }
       layer.textContent = '';
       layer.appendChild(fragment);
+    }
+
+    // "10s buffered ahead" / "Fully buffered" for the point the viewer is
+    // inspecting (the hovered time, or the playhead when not hovering).
+    function updatePreviewBuffer(anchorTime) {
+      if (!pvBuffer) return;
+      const total = mediaDuration(video);
+      if (!total || !pvBuffer) { pvBuffer.hidden = true; pvBuffer.textContent = ''; return; }
+      const t = clamp(Number(anchorTime) || 0, 0, total);
+      const ahead = bufferedAheadAt(t);
+      const remaining = Math.max(0, total - t);
+      if (ahead > 0.5 && remaining > 0.5) {
+        pvBuffer.hidden = false;
+        pvBuffer.textContent = ahead >= remaining - 0.75
+          ? 'Fully buffered'
+          : formatSpanDuration(ahead) + ' buffered ahead';
+      } else {
+        pvBuffer.hidden = true;
+        pvBuffer.textContent = '';
+      }
     }
 
     function bufferedSpans() {
@@ -524,12 +1088,14 @@
         played.style.width = '0%';
         if (watchedLayer.firstChild) { watchedLayer.textContent = ''; watchedLayer.dataset.mwpSig = ''; }
         if (bufferLayer.firstChild) { bufferLayer.textContent = ''; bufferLayer.dataset.mwpSig = ''; }
+        if (pvBuffer) { pvBuffer.hidden = true; pvBuffer.textContent = ''; }
         return;
       }
       const time = clamp(Number(video.currentTime) || 0, 0, total);
-      played.style.width = (time / total * 100).toFixed(3) + '%';
+      played.style.width = (timeToRatio(time) * 100).toFixed(3) + '%';
       replaceSegments(watchedLayer, watched, total, 'mwp-tl__seg mwp-tl__watched');
       replaceSegments(bufferLayer, bufferedSpans(), total, 'mwp-tl__seg mwp-tl__buf');
+      updatePreviewBuffer(hoverVisible ? ratioToTime(hoverRatio) : time);
     }
 
     function scheduleFills() {
@@ -682,9 +1248,11 @@
       previewSource = source || '';
       generation++;
       previewCache.clear();
-      inFlight = null;
       desired = null;
       previewsDisabled = false;
+      if (captureTimer) { clearTimeout(captureTimer); captureTimer = 0; }
+      if (activeRequest) activeRequest.cancelled = true;
+      if (activeStage !== 'capture') { activeRequest = null; activeStage = ''; }
       clearProbe();
       if (pvCtx) {
         try { pvCtx.clearRect(0, 0, PREVIEW_W, PREVIEW_H); } catch { /* noop */ }
@@ -725,6 +1293,7 @@
     function probeWait(media, events, timeout, request) {
       return new Promise((resolve, reject) => {
         let settled = false;
+        const aborted = () => request.cancelled || request.token !== generation;
         function finish(error) {
           if (settled) return;
           settled = true;
@@ -738,16 +1307,18 @@
         function onError() { finish(new Error('preview media error')); }
         const timer = setTimeout(() => finish(new Error('preview timeout')), timeout);
         const poll = setInterval(() => {
-          if (request.token !== generation) finish(new Error('preview aborted'));
-        }, 80);
+          if (aborted()) finish(new Error('preview aborted'));
+        }, 40);
         events.forEach(name => media.addEventListener(name, onReady));
         media.addEventListener('error', onError);
+        if (aborted()) finish(new Error('preview aborted'));
       });
     }
 
     function waitForFrame(media, request) {
       return new Promise(resolve => {
         let settled = false;
+        const aborted = () => request.cancelled || request.token !== generation;
         function done() {
           if (settled) return;
           settled = true;
@@ -757,8 +1328,9 @@
         }
         const timer = setTimeout(done, 300);
         const poll = setInterval(() => {
-          if (request.token !== generation) done();
-        }, 80);
+          if (aborted()) done();
+        }, 40);
+        if (aborted()) { done(); return; }
         try {
           if (typeof media.requestVideoFrameCallback === 'function') {
             media.requestVideoFrameCallback(done);
@@ -770,7 +1342,7 @@
     }
 
     async function capturePreview(request) {
-      const aborted = () => request.token !== generation;
+      const aborted = () => request.cancelled || request.token !== generation;
       if (aborted()) throw new Error('preview aborted');
       const media = ensureProbe(request.source);
 
@@ -837,68 +1409,138 @@
       }
     }
 
+    function rememberCanvas(key, canvas) {
+      if (!key || !canvas) return;
+      previewCache.delete(key);
+      previewCache.set(key, canvas);
+      while (previewCache.size > MAX_PREVIEWS) {
+        const oldest = previewCache.keys().next().value;
+        previewCache.delete(oldest);
+      }
+    }
+
     function refreshPreview() {
       if (!hoverVisible) return;
       if (!desired || !desired.allowed) {
+        if (captureTimer) { clearTimeout(captureTimer); captureTimer = 0; }
+        if (activeRequest) activeRequest.cancelled = true;
+        if (activeStage !== 'capture') { activeRequest = null; activeStage = ''; }
         preview.classList.remove('is-loading');
         preview.classList.add('is-bare');
         return;
       }
       const cached = previewCache.get(desired.key);
       if (cached) {
+        if (captureTimer) { clearTimeout(captureTimer); captureTimer = 0; }
+        if (activeRequest && activeRequest.key !== desired.key) activeRequest.cancelled = true;
         drawCachedFrame(cached);
         return;
       }
       preview.classList.add('is-loading');
       preview.classList.remove('is-bare');
-      ensureCapture();
+      schedulePreview();
     }
 
-    function ensureCapture() {
-      if (destroyed || inFlight || !desired || !desired.allowed || !desired.key) return;
-      if (previewCache.has(desired.key)) { refreshPreview(); return; }
+    function schedulePreview() {
+      if (captureTimer || destroyed) return;
+      captureTimer = window.setTimeout(() => {
+        captureTimer = 0;
+        pumpPreview();
+      }, PREVIEW_DEBOUNCE_MS);
+    }
+
+    // Pump the single capture slot toward whatever bucket is hovered now.
+    function pumpPreview() {
+      if (destroyed || !hoverVisible || !desired || !desired.allowed) return;
+      const key = desired.key;
+      const cached = previewCache.get(key);
+      if (cached) {
+        drawCachedFrame(cached);
+        return;
+      }
+      preview.classList.add('is-loading');
+      preview.classList.remove('is-bare');
+      if (activeRequest) {
+        if (activeRequest.key === key && activeStage !== '') return;
+        activeRequest.cancelled = true;
+        if (activeStage === 'capture') return; // its settle handler pumps again
+        activeRequest = null;
+        activeStage = '';
+      }
+      startPreviewRequest(key);
+    }
+
+    function startPreviewRequest(key) {
       const request = {
-        key: desired.key,
+        key,
         time: desired.time,
         source: previewSource,
         token: generation,
+        cancelled: false,
       };
-      inFlight = request;
-      capturePreview(request).then(canvas => {
-        if (inFlight === request) inFlight = null;
-        if (request.token !== generation) return;
-        previewCache.set(request.key, canvas);
-        while (previewCache.size > MAX_PREVIEWS) {
-          const oldest = previewCache.keys().next().value;
-          previewCache.delete(oldest);
+      activeRequest = request;
+      activeStage = 'lookup';
+      readStoredPreview(request.source, key).then(stored => {
+        if (activeRequest !== request) return;
+        if (request.cancelled || request.token !== generation) {
+          activeRequest = null;
+          activeStage = '';
+          pumpPreview();
+          return;
         }
-        if (hoverVisible && desired && desired.key === request.key) {
-          drawCachedFrame(canvas);
+        if (stored) {
+          activeRequest = null;
+          activeStage = '';
+          rememberCanvas(key, stored);
+          if (hoverVisible && desired && desired.key === key) drawCachedFrame(stored);
+          else pumpPreview();
+          return;
         }
-        if (hoverVisible && desired && desired.allowed && !previewCache.has(desired.key)) {
-          ensureCapture();
-        }
+        activeStage = 'capture';
+        return capturePreview(request).then(canvas => {
+          if (activeRequest !== request) return;
+          activeRequest = null;
+          activeStage = '';
+          if (request.cancelled || request.token !== generation) { pumpPreview(); return; }
+          rememberCanvas(key, canvas);
+          if (desired && desired.key === key) writeStoredPreview(request.source, key, canvas);
+          if (hoverVisible && desired && desired.key === key) drawCachedFrame(canvas);
+          else pumpPreview();
+        }).catch(() => {
+          if (activeRequest !== request) return;
+          activeRequest = null;
+          activeStage = '';
+          if (request.cancelled || request.token !== generation) { pumpPreview(); return; }
+          previewsDisabled = true;
+          desired = null;
+          if (hoverVisible) {
+            preview.classList.remove('is-loading');
+            preview.classList.add('is-bare');
+          }
+        });
       }).catch(() => {
-        if (inFlight === request) inFlight = null;
-        if (request.token !== generation) return; // source switched: try again there
-        previewsDisabled = true;
-        desired = null;
-        if (hoverVisible) {
-          preview.classList.remove('is-loading');
-          preview.classList.add('is-bare');
-        }
+        if (activeRequest !== request) return;
+        activeRequest = null;
+        activeStage = '';
+        pumpPreview();
       });
     }
 
     // ---- Hover card ----
     function ptrOnLoopHandle(target) {
-      return Boolean(target && target.closest && target.closest('.mwp-tl__loop-handle'));
+      return Boolean(target && target.closest
+        && target.closest('.mwp-tl__loop-handle, .mwp-tl__loop-hit'));
     }
 
     function hideHover() {
-      if (!hoverVisible) return;
+      if (!hoverVisible && !desired) return;
       hoverVisible = false;
       desired = null;
+      if (captureTimer) { clearTimeout(captureTimer); captureTimer = 0; }
+      if (activeRequest) {
+        activeRequest.cancelled = true;
+        if (activeStage !== 'capture') { activeRequest = null; activeStage = ''; }
+      }
       progress.classList.remove('is-hovering');
       preview.classList.remove('is-visible');
     }
@@ -929,8 +1571,9 @@
       progress.classList.add('is-hovering');
       hoverMarker.style.left = (ratio * 100).toFixed(3) + '%';
 
-      const time = ratio * total;
+      const time = ratioToTime(ratio);
       pvTime.textContent = formatTime(time);
+      updatePreviewBuffer(time);
 
       const delta = time - (Number(video.currentTime) || 0);
       if (Math.abs(delta) >= 1) {
@@ -976,7 +1619,11 @@
     function onPointerMove(event) {
       pointerInside = true;
       if (event.pointerType === 'touch' && !scrubbing) return;
-      if (loopDragging) return;
+      if (loopDragging || loopBandDrag || pinch) return;
+      if (event.target && event.target.closest && event.target.closest('.mwp-tl__zoom')) {
+        hideHover();
+        return;
+      }
       if (ptrOnLoopHandle(event.target)) { hideHover(); return; }
       if (typeof event.clientX !== 'number') return;
       hoverFromClientX(event.clientX);
@@ -984,6 +1631,7 @@
 
     function onPointerDown(event) {
       if (event.pointerType === 'mouse' && event.button !== 0) return;
+      if (event.target && event.target.closest && event.target.closest('.mwp-tl__zoom')) return;
       scrubbing = true;
       pointerInside = true;
       progress.classList.add('is-scrubbing');
@@ -1019,7 +1667,9 @@
     function renderChapters() {
       const total = mediaDuration(video);
       const list = total > 0 ? chapters.filter(chapter => chapter.start <= total + 0.05) : [];
-      let signature = total > 0 ? total.toFixed(2) + '|' : '0|';
+      let signature = total > 0
+        ? total.toFixed(2) + '|' + Math.round(viewStart * 100) + '-' + Math.round(viewEnd * 100) + '|'
+        : '0|';
       for (let i = 0; i < list.length; i++) signature += list[i].start + ':' + list[i].title + '|';
       if (signature === chapterSignature) return;
       chapterSignature = signature;
@@ -1033,7 +1683,10 @@
       list.forEach((chapter, index) => {
         const button = make('button', 'mwp-tl__chapter');
         button.type = 'button';
-        button.style.left = (clamp(chapter.start / total, 0, 1) * 100).toFixed(3) + '%';
+        const chapterRatio = timeToRatio(chapter.start);
+        const inView = chapter.start >= viewStart - 0.01 && chapter.start <= viewEnd + 0.01;
+        button.style.left = (chapterRatio * 100).toFixed(3) + '%';
+        button.hidden = !inView || (chapter.start > 0 && chapterRatio <= 0.001);
         button.dataset.start = String(chapter.start);
         const label = chapter.title || ('Chapter ' + (index + 1));
         button.setAttribute('aria-label', label + ' at ' + formatTime(chapter.start));
@@ -1138,7 +1791,7 @@
       if (!rect.width) return;
       const width = loopTip.offsetWidth || 124;
       const half = width / 2;
-      const x = clamp(time / total, 0, 1) * rect.width;
+      const x = timeToRatio(time) * rect.width;
       const center = rect.width >= width + 8
         ? clamp(x, half + 4, rect.width - half - 4)
         : rect.width / 2;
@@ -1150,9 +1803,124 @@
       updateLoopTip();
     }
 
+    function loopStorageKey() {
+      return canPersist && storageKey ? LOOP_PREFIX + storageKey : '';
+    }
+
+    function saveLoopMemory() {
+      const key = loopStorageKey();
+      if (!key) return;
+      try {
+        if (loop) {
+          window.localStorage.setItem(key, JSON.stringify({
+            a: Math.round(loop.start * 100) / 100,
+            b: Math.round(loop.end * 100) / 100,
+            rate: loopRate,
+            updated: Date.now(),
+          }));
+        } else if (loopArmed === null) {
+          window.localStorage.removeItem(key);
+        }
+      } catch { /* quota or private mode */ }
+    }
+
+    function readLoopMemory(key) {
+      if (!canPersist || !key) return null;
+      try {
+        const raw = window.localStorage.getItem(LOOP_PREFIX + key);
+        if (!raw) return null;
+        const data = JSON.parse(raw);
+        const total = duration || mediaDuration(video);
+        const range = normalizeLoopRange(data.a, data.b, total) || normalizeLoopRange(data.start, data.end, total);
+        if (!range) return null;
+        const rate = LOOP_RATES.indexOf(Number(data.rate)) >= 0 ? Number(data.rate) : 1;
+        return { start: range.start, end: range.end, rate };
+      } catch { return null; }
+    }
+
+    function restoreLoopMemory(key) {
+      const remembered = readLoopMemory(key);
+      if (!remembered) return false;
+      loop = { start: remembered.start, end: remembered.end };
+      loopArmed = null;
+      loopRate = remembered.rate;
+      applyLoopRate();
+      if (!video.paused) startLoopTicker();
+      return true;
+    }
+
+    function setVideoRate(rate) {
+      if (Math.abs((Number(video.playbackRate) || 1) - rate) < 0.001) return;
+      expectedRate = rate;
+      try { video.playbackRate = rate; } catch { expectedRate = null; return; }
+      window.setTimeout(() => {
+        if (expectedRate === rate) expectedRate = null;
+      }, 160);
+    }
+
+    // Practice speed (0.5× / 0.75× / 1×) applies while a loop is active and the
+    // viewer's own playback rate comes back when the loop is cleared.
+    function applyLoopRate() {
+      if (loop) {
+        if (!appliedLoopRate) {
+          baselineRate = Number(video.playbackRate) || 1;
+          appliedLoopRate = true;
+        }
+        setVideoRate(loopRate);
+      } else if (appliedLoopRate) {
+        appliedLoopRate = false;
+        setVideoRate(clamp(baselineRate, 0.0625, 16));
+      }
+    }
+
+    function onRateChange() {
+      const rate = Number(video.playbackRate) || 1;
+      if (expectedRate !== null && Math.abs(rate - expectedRate) < 0.001) {
+        expectedRate = null;
+        return;
+      }
+      expectedRate = null;
+      if (loop && Math.abs(rate - loopRate) < 0.001) {
+        // Late echo of our own assignment: keep the captured baseline.
+        appliedLoopRate = true;
+        return;
+      }
+      baselineRate = rate;
+      if (loop) {
+        // Something outside the loop controls changed the rate; remember it
+        // as the viewer's normal speed and keep the loop's practice speed on.
+        appliedLoopRate = false;
+        applyLoopRate();
+        renderLoopSpeed();
+      }
+    }
+
+    function onSpeedButtonClick(event) {
+      if (event) { event.preventDefault(); event.stopPropagation(); }
+      if (destroyed || !loop) return;
+      const index = LOOP_RATES.indexOf(loopRate);
+      loopRate = LOOP_RATES[(index + 1) % LOOP_RATES.length];
+      applyLoopRate();
+      renderLoopSpeed();
+      saveLoopMemory();
+      announce('Loop speed ' + formatRate(loopRate) + (loopRate === 1 ? ' (normal)' : ''));
+    }
+
+    function renderLoopSpeed() {
+      if (!speedButton) return;
+      const active = Boolean(loop);
+      speedButton.hidden = !active;
+      if (!active) return;
+      const label = speedButton.querySelector('.mwp-tl-speedbtn__label');
+      if (label) label.textContent = formatRate(loopRate);
+      speedButton.dataset.rate = String(loopRate);
+      speedButton.setAttribute('aria-label', 'Loop speed ' + formatRate(loopRate) + ' — click to change');
+      speedButton.title = 'Loop practice speed: ' + formatRate(loopRate) + ' — click to change';
+    }
+
     function renderLoopButton() {
       if (!loopButton) return;
-      const total = mediaDuration(video);
+      const total = duration || mediaDuration(video);
       const tooShort = total > 0 && total < LOOP_MIN;
       const unavailable = total < LOOP_MIN;
       loopButton.disabled = unavailable;
@@ -1161,8 +1929,10 @@
       let hint = 'Loop a section (A sets the start, B sets the end)';
       if (loop) {
         state = 'active';
-        label = 'Turn off loop ' + formatTime(loop.start) + ' to ' + formatTime(loop.end);
-        hint = 'Looping ' + formatTime(loop.start) + '–' + formatTime(loop.end) + ' (click to clear, or press X)';
+        label = 'Turn off loop ' + formatTime(loop.start) + ' to ' + formatTime(loop.end)
+          + ' (' + formatSpanDuration(loop.end - loop.start) + ')';
+        hint = 'Looping ' + formatTime(loop.start) + '–' + formatTime(loop.end) + ' · '
+          + formatSpanDuration(loop.end - loop.start) + ' (click to clear, or press X)';
       } else if (loopArmed !== null) {
         state = 'armed';
         label = 'Set loop end after ' + formatTime(loopArmed);
@@ -1175,11 +1945,25 @@
       loopButton.setAttribute('aria-pressed', state === 'active' ? 'true' : 'false');
       loopButton.setAttribute('aria-label', label);
       loopButton.setAttribute('title', hint);
+      const timeSpan = loopButton.querySelector('.mwp-tl-loopbtn__time');
+      if (timeSpan) {
+        if (loop) {
+          timeSpan.hidden = false;
+          timeSpan.textContent = formatTime(loop.start) + '–' + formatTime(loop.end)
+            + ' · ' + formatSpanDuration(loop.end - loop.start);
+        } else if (loopArmed !== null) {
+          timeSpan.hidden = false;
+          timeSpan.textContent = 'A ' + formatTime(loopArmed);
+        } else {
+          timeSpan.hidden = true;
+          timeSpan.textContent = '';
+        }
+      }
     }
 
     function renderLoop() {
       if (destroyed) return;
-      const total = mediaDuration(video);
+      const total = duration || mediaDuration(video);
       const hasRegion = Boolean(loop && total > 0);
       const hasArmed = !hasRegion && loopArmed !== null && total > 0;
 
@@ -1188,16 +1972,21 @@
         loopFill.hidden = true;
         loopStartHandle.hidden = true;
         loopEndHandle.hidden = true;
+        loopBand.hidden = true;
+        loopHit.hidden = true;
         loopFill.style.left = '';
         loopFill.style.width = '';
-        progress.classList.remove('has-loop');
+        loopBand.style.left = '';
+        loopBand.style.width = '';
+        progress.classList.remove('has-loop', 'is-close');
         hideLoopTip();
         renderLoopButton();
+        renderLoopSpeed();
         return;
       }
 
       const startTime = hasRegion ? loop.start : loopArmed;
-      const startPct = clamp(startTime / total, 0, 1) * 100;
+      const startPct = timeToRatio(startTime) * 100;
       loopLayer.hidden = false;
       loopStartHandle.hidden = false;
       loopStartHandle.style.left = startPct.toFixed(3) + '%';
@@ -1206,33 +1995,52 @@
       loopStartHandle.setAttribute('aria-valuetext', formatTime(startTime));
 
       if (hasRegion) {
-        const endPct = clamp(loop.end / total, 0, 1) * 100;
+        const endPct = timeToRatio(loop.end) * 100;
         loopEndHandle.hidden = false;
         loopEndHandle.style.left = endPct.toFixed(3) + '%';
         loopEndHandle.setAttribute('aria-valuemax', total.toFixed(2));
         loopEndHandle.setAttribute('aria-valuenow', loop.end.toFixed(2));
         loopEndHandle.setAttribute('aria-valuetext', formatTime(loop.end));
         loopFill.hidden = false;
-        loopFill.style.left = startPct.toFixed(3) + '%';
-        loopFill.style.width = Math.max(0, endPct - startPct).toFixed(3) + '%';
+        const leftPct = Math.min(startPct, endPct);
+        const widthPct = Math.max(0, Math.abs(endPct - startPct));
+        loopFill.style.left = leftPct.toFixed(3) + '%';
+        loopFill.style.width = widthPct.toFixed(3) + '%';
+        loopBand.hidden = false;
+        loopBand.style.left = leftPct.toFixed(3) + '%';
+        loopBand.style.width = widthPct.toFixed(3) + '%';
         progress.classList.add('has-loop');
+
+        // Tight loops would stack the two handles on top of each other; hand
+        // the pointer to a wider hit zone split at the region midpoint.
+        const rect = progress.getBoundingClientRect();
+        const pxWidth = rect.width ? widthPct / 100 * rect.width : 999;
+        const close = pxWidth < (coarsePointer && coarsePointer.matches ? 34 : 24);
+        progress.classList.toggle('is-close', close);
+        loopHit.hidden = !close;
+        if (close) loopHit.style.left = ((startPct + endPct) / 2).toFixed(3) + '%';
       } else {
         loopEndHandle.hidden = true;
         loopFill.hidden = true;
         loopFill.style.left = '';
         loopFill.style.width = '';
-        progress.classList.remove('has-loop');
+        loopBand.hidden = true;
+        loopBand.style.left = '';
+        loopBand.style.width = '';
+        loopHit.hidden = true;
+        progress.classList.remove('has-loop', 'is-close');
       }
 
       if (loopTipFor) updateLoopTip();
       renderLoopButton();
+      renderLoopSpeed();
     }
 
     function syncLoopDuration() {
-      const total = mediaDuration(video);
+      const total = duration || mediaDuration(video);
       if (!total) {
         if (loop || loopArmed !== null) clearLoop(true);
-        else renderLoopButton();
+        else { renderLoopButton(); renderLoopSpeed(); }
         return;
       }
       const minGap = Math.min(LOOP_MIN, total);
@@ -1242,6 +2050,7 @@
         if (end - start <= 0.01) {
           loop = null;
           stopLoopTicker();
+          applyLoopRate();
         } else {
           loop = { start, end };
         }
@@ -1251,16 +2060,23 @@
       renderLoop();
     }
 
-    function clearLoop(silent) {
-      if (!loop && loopArmed === null) return false;
+    function clearLoop(silent, forget) {
+      if (forget === undefined) forget = !silent;
+      if (!loop && loopArmed === null) {
+        if (forget) saveLoopMemory();
+        return false;
+      }
       loop = null;
       loopArmed = null;
       loopDragging = null;
+      loopBandDrag = null;
       stopLoopTicker();
-      progress.classList.remove('is-loop-dragging');
+      applyLoopRate();
+      progress.classList.remove('is-loop-dragging', 'is-band-dragging', 'is-close');
       if (loopStartHandle) loopStartHandle.classList.remove('is-dragging');
       if (loopEndHandle) loopEndHandle.classList.remove('is-dragging');
       renderLoop();
+      if (forget) saveLoopMemory();
       if (!silent) announce('Loop cleared');
       return true;
     }
@@ -1278,14 +2094,16 @@
       if (b - a <= 0.01) return false;
       loop = { start: a, end: b };
       loopArmed = null;
+      applyLoopRate();
       const time = Number(video.currentTime) || 0;
       if (time < a - 0.05 || time >= b - 0.02) {
         try { video.currentTime = a; } catch { /* keep current frame */ }
         lastTime = null;
       }
       renderLoop();
+      saveLoopMemory();
       if (!video.paused) startLoopTicker();
-      announce('Looping ' + formatTime(a) + ' – ' + formatTime(b) + ' · press X to clear');
+      announce('Looping ' + formatTime(a) + ' – ' + formatTime(b) + ' · ' + formatSpanDuration(b - a) + ' · press X to clear');
       return true;
     }
 
@@ -1300,6 +2118,7 @@
         const nextStart = clamp(Number(time) || 0, 0, Math.max(0, loop.end - minGap));
         loop = { start: nextStart, end: loop.end };
         renderLoop();
+        saveLoopMemory();
         announce('Loop start ' + formatTime(nextStart) + ' · looping ' + formatTime(loop.start) + ' – ' + formatTime(loop.end));
         return true;
       }
@@ -1322,6 +2141,7 @@
         const end = clamp(t, Math.min(total, loop.start + minGap), total);
         loop = { start: clamp(loop.start, 0, Math.max(0, end - minGap)), end };
         renderLoop();
+        saveLoopMemory();
         if (!video.paused && (Number(video.currentTime) || 0) >= loop.end - 0.02) loopWrapIfNeeded();
         announce('Loop end ' + formatTime(end) + ' · looping ' + formatTime(loop.start) + ' – ' + formatTime(loop.end));
         return true;
@@ -1378,13 +2198,14 @@
 
     function loopTimeFromPointer(event) {
       const rect = progress.getBoundingClientRect();
-      const total = mediaDuration(video);
+      const total = duration || mediaDuration(video);
       if (!rect.width || !total) return null;
-      return clamp((event.clientX - rect.left) / rect.width, 0, 1) * total;
+      const ratio = clamp((event.clientX - rect.left) / rect.width, 0, 1);
+      return ratioToTime(ratio);
     }
 
     function updateLoopHandle(which, time) {
-      const total = mediaDuration(video);
+      const total = duration || mediaDuration(video);
       if (!total) return;
       const minGap = Math.min(LOOP_MIN, total);
       if (loop) {
@@ -1421,6 +2242,25 @@
     }
 
     function onWindowLoopMove(event) {
+      if (loopBandDrag) {
+        if (!loop) return;
+        const drag = loopBandDrag;
+        const dx = (Number(event.clientX) || 0) - drag.startX;
+        if (Math.abs(dx) >= 3) drag.moved = true;
+        if (!drag.moved) return;
+        const total = duration || mediaDuration(video);
+        if (!total) return;
+        const span = drag.origEnd - drag.origStart;
+        const viewSpan = viewEnd > viewStart ? viewEnd - viewStart : total;
+        const delta = dx / drag.width * viewSpan;
+        let start = drag.origStart + delta;
+        start = clamp(start, 0, Math.max(0, total - span));
+        const end = Math.min(total, start + span);
+        loop = { start, end };
+        renderLoop();
+        if (!video.paused && (Number(video.currentTime) || 0) >= loop.end - 0.02) loopWrapIfNeeded();
+        return;
+      }
       if (!loopDragging) return;
       const time = loopTimeFromPointer(event);
       if (time !== null) updateLoopHandle(loopDragging, time);
@@ -1433,6 +2273,75 @@
       if (loopStartHandle) loopStartHandle.classList.remove('is-dragging');
       if (loopEndHandle) loopEndHandle.classList.remove('is-dragging');
       hideLoopTip();
+      if (loop) {
+        saveLoopMemory();
+        announce('Loop ' + formatTime(loop.start) + ' – ' + formatTime(loop.end)
+          + ' · ' + formatSpanDuration(loop.end - loop.start));
+      }
+    }
+
+    function onLoopBandDown(event) {
+      if (destroyed || event.defaultPrevented || !loop) return;
+      if (event.pointerType === 'mouse' && event.button !== 0) return;
+      event.preventDefault();
+      event.stopPropagation();
+      hideHover();
+      hideLoopTip();
+      const rect = progress.getBoundingClientRect();
+      loopBandDrag = {
+        pointerId: event.pointerId,
+        startX: Number(event.clientX) || 0,
+        width: rect.width || 1,
+        origStart: loop.start,
+        origEnd: loop.end,
+        moved: false,
+      };
+      progress.classList.add('is-loop-dragging', 'is-band-dragging');
+      if (event.pointerId !== undefined) {
+        try { loopBand.setPointerCapture(event.pointerId); } catch { /* optional */ }
+      }
+    }
+
+    function finishLoopBandDrag(event) {
+      if (!loopBandDrag) return;
+      const drag = loopBandDrag;
+      loopBandDrag = null;
+      progress.classList.remove('is-loop-dragging', 'is-band-dragging');
+      if (drag.pointerId !== undefined) {
+        try { loopBand.releasePointerCapture(drag.pointerId); } catch { /* optional */ }
+      }
+      if (!loop) return;
+      if (!drag.moved && event && event.type === 'pointerup') {
+        // A plain click on the band seeks inside the loop (and keeps it).
+        const time = loopTimeFromPointer(event);
+        if (time !== null) {
+          resumeAt = 0;
+          hideResumePill();
+          seekTo(time);
+        }
+        return;
+      }
+      saveLoopMemory();
+      announce('Loop ' + formatTime(loop.start) + ' – ' + formatTime(loop.end)
+        + ' · ' + formatSpanDuration(loop.end - loop.start));
+    }
+
+    function onLoopHitDown(event) {
+      if (!loop || destroyed || event.defaultPrevented) return;
+      if (event.pointerType === 'mouse' && event.button !== 0) return;
+      const time = loopTimeFromPointer(event);
+      if (time === null) return;
+      const which = time <= (loop.start + loop.end) / 2 ? 'start' : 'end';
+      onLoopHandleDown(which, event);
+    }
+
+    function onLoopHitMove(event) {
+      if (loopDragging || loopBandDrag || !loop || !progress.classList.contains('is-close')) return;
+      if (event.pointerType === 'touch') return;
+      const time = loopTimeFromPointer(event);
+      if (time === null) return;
+      const which = time <= (loop.start + loop.end) / 2 ? 'start' : 'end';
+      if (loopTipFor !== which) showLoopTip(which);
     }
 
     function onLoopHandleKey(which, event) {
@@ -1461,12 +2370,16 @@
       event.stopPropagation();
       showLoopTip(which);
       updateLoopHandle(which, next);
+      if (loop) {
+        saveLoopMemory();
+        updateLoopTip();
+      }
     }
 
     function bindLoopHandle(handle, which) {
       listen(handle, 'pointerdown', event => onLoopHandleDown(which, event));
       listen(handle, 'pointerenter', event => {
-        if (event.pointerType === 'touch' || loopDragging) return;
+        if (event.pointerType === 'touch' || loopDragging || progress.classList.contains('is-close')) return;
         showLoopTip(which);
       });
       listen(handle, 'pointerleave', () => {
@@ -1486,21 +2399,205 @@
 
     bindLoopHandle(loopStartHandle, 'start');
     bindLoopHandle(loopEndHandle, 'end');
+    listen(loopHit, 'pointerdown', onLoopHitDown);
+    listen(loopHit, 'pointermove', onLoopHitMove, passive);
+    listen(loopHit, 'pointerleave', () => {
+      if (!loopDragging) hideLoopTip();
+    });
+    listen(loopBand, 'pointerdown', onLoopBandDown);
     if (loopButton) listen(loopButton, 'click', onLoopButtonClick);
+    if (speedButton) listen(speedButton, 'click', onSpeedButtonClick);
+
+    // ---- Deep links (?t=83&loop=10,20) ----
+    function applyDeepLinkState() {
+      if (!canPersist || deepLinkConsumed) return false;
+      const params = readDeepLinkParams();
+      if (!params.present) { deepLinkConsumed = true; return false; }
+      const total = duration || mediaDuration(video);
+      if (!total) return false;
+      deepLinkConsumed = true;
+      let applied = false;
+      if (params.loop) {
+        const range = normalizeLoopRange(params.loop.start, params.loop.end, total);
+        if (range) {
+          loop = { start: range.start, end: range.end };
+          loopArmed = null;
+          loopRate = 1;
+          applyLoopRate();
+          saveLoopMemory();
+          if (!video.paused) startLoopTicker();
+          applied = true;
+        }
+      }
+      let seekTime = null;
+      if (params.t !== null && Number.isFinite(params.t)) {
+        seekTime = clamp(params.t, 0, Math.max(0, total - 0.05));
+      } else if (params.loop && loop) {
+        seekTime = loop.start;
+      }
+      if (params.loop && loop && seekTime !== null) {
+        // A shared loop link always opens inside its loop.
+        seekTime = clamp(seekTime, loop.start, Math.max(loop.start, loop.end - 0.01));
+      } else if (params.t !== null && loop
+        && (seekTime < loop.start - 0.05 || seekTime > loop.end + 0.05)) {
+        // A timestamp link outranks a locally remembered loop, but leaves the
+        // memory in place for when the video is opened normally again.
+        clearLoop(true, false);
+      }
+      if (seekTime !== null) {
+        resumeAt = 0;
+        hideResumePill();
+        try { video.currentTime = seekTime; } catch { /* keep current position */ }
+        lastTime = null;
+        scheduleFills();
+        applied = true;
+      }
+      if (applied) {
+        // A player-handled link wins over any resume prompt for the same file.
+        resumeOffered = true;
+        hideResumePill();
+        renderLoop();
+        const at = seekTime !== null ? seekTime : (Number(video.currentTime) || 0);
+        announce('Opened at ' + formatTime(at)
+          + (loop ? ' · loop ' + formatTime(loop.start) + '–' + formatTime(loop.end) : ''), 4200);
+      }
+      return applied;
+    }
+
+    // ---- Buffering status + autoplay prompt ----
+    function setStatus(text, stalled) {
+      if (!statusChip) return;
+      statusChip.textContent = text;
+      statusChip.classList.toggle('is-stalled', Boolean(stalled));
+      statusChip.hidden = false;
+      statusChip.classList.add('is-visible');
+    }
+
+    function clearStatus() {
+      if (bufferingTimer) { clearTimeout(bufferingTimer); bufferingTimer = 0; }
+      if (!statusChip) return;
+      statusChip.classList.remove('is-visible', 'is-stalled');
+      statusChip.hidden = true;
+      statusChip.textContent = '';
+    }
+
+    function onWaiting() {
+      if (destroyed || video.paused || video.ended) return;
+      if (bufferingTimer) clearTimeout(bufferingTimer);
+      bufferingTimer = window.setTimeout(() => {
+        bufferingTimer = 0;
+        if (destroyed || video.paused || video.ended) return;
+        if (video.readyState >= 3) return;
+        setStatus('Buffering…', false);
+      }, 320);
+    }
+
+    function onStalled() {
+      if (destroyed || video.paused || video.ended) return;
+      if (bufferingTimer) clearTimeout(bufferingTimer);
+      bufferingTimer = window.setTimeout(() => {
+        bufferingTimer = 0;
+        if (destroyed || video.paused || video.ended) return;
+        const time = Number(video.currentTime) || 0;
+        if (video.readyState >= 3 && bufferedAheadAt(time) > 0.5) return;
+        setStatus('Stalled — waiting for more video…', true);
+      }, 1000);
+    }
+
+    function showAutoplayPrompt() {
+      if (destroyed) return;
+      if (autoplayPrompt) {
+        autoplayPrompt.hidden = false;
+        autoplayPrompt.classList.add('is-visible');
+        announce('Autoplay was blocked — press Play to start', 4200);
+      } else {
+        announce('Autoplay was blocked — press Play to start', 4200);
+      }
+    }
+
+    function hideAutoplayPrompt() {
+      if (!autoplayPrompt) return;
+      autoplayPrompt.classList.remove('is-visible');
+      autoplayPrompt.hidden = true;
+    }
+
+    function handlePlayRejection(error) {
+      if (destroyed || !error) return;
+      if (error.name === 'NotAllowedError') showAutoplayPrompt();
+    }
+
+    function installPlayGuard() {
+      try {
+        if (typeof video.play !== 'function') return;
+        hadOwnPlay = Object.prototype.hasOwnProperty.call(video, 'play');
+        previousOwnPlay = hadOwnPlay ? video.play : null;
+        originalPlay = video.play.bind(video);
+        wrappedPlay = function () {
+          const result = originalPlay.apply(null, arguments);
+          if (result && typeof result.catch === 'function') {
+            result.catch(error => handlePlayRejection(error));
+          }
+          return result;
+        };
+        let installed = false;
+        try {
+          video.play = wrappedPlay;
+          installed = video.play === wrappedPlay;
+        } catch {
+          installed = false;
+        }
+        if (!installed) {
+          try {
+            Object.defineProperty(video, 'play', { value: wrappedPlay, configurable: true, writable: true });
+            installed = video.play === wrappedPlay;
+          } catch { installed = false; }
+        }
+        if (!installed) { originalPlay = null; wrappedPlay = null; }
+      } catch {
+        originalPlay = null;
+        wrappedPlay = null;
+      }
+    }
+
+    function removePlayGuard() {
+      if (!wrappedPlay) return;
+      try {
+        if (video.play === wrappedPlay) {
+          if (hadOwnPlay) video.play = previousOwnPlay;
+          else delete video.play;
+        }
+      } catch { /* ignore */ }
+      wrappedPlay = null;
+      originalPlay = null;
+    }
+
+    if (autoplayPlayButton) {
+      listen(autoplayPlayButton, 'click', event => {
+        event.preventDefault();
+        event.stopPropagation();
+        hideAutoplayPrompt();
+        try {
+          const played = originalPlay ? originalPlay() : video.play();
+          if (played && typeof played.catch === 'function') played.catch(error => handlePlayRejection(error));
+        } catch { /* ignore */ }
+      });
+    }
 
     // ---- Video events ----
     function onLoadedMetadata() {
       if (destroyed) return;
       duration = mediaDuration(video);
       const key = storageKeyFor(video);
+      let keyChanged = false;
       if (key && key !== loadedKey) {
+        keyChanged = true;
         loadedKey = key;
         storageKey = canPersist ? key : '';
         resumeOffered = false;
         resumeAt = 0;
         hideResumePill();
         lastTime = null;
-        clearLoop(true);
+        clearLoop(true, false);
         if (canPersist) {
           saved = readSaved(key);
           watched = saved ? saved.ranges.map(range => [range[0], range[1]]) : [];
@@ -1508,22 +2605,36 @@
           saved = null;
           watched = [];
         }
+        viewStart = 0;
+        viewEnd = duration;
+        loopNeedsRestore = true;
       } else if (key && storageKey !== key) {
         storageKey = canPersist ? key : '';
       }
+      if (!(viewEnd > viewStart)) { viewStart = 0; viewEnd = duration; }
+      if (keyChanged || loopNeedsRestore) {
+        loopNeedsRestore = false;
+        if (canPersist && storageKey && !loop) restoreLoopMemory(storageKey);
+      }
+      if (canPersist) applyDeepLinkState();
+      clampView();
       syncLoopDuration();
       maybeOfferResume();
       renderChapters();
       const sourceChanged = syncPreviewSource();
       if (sourceChanged && hoverVisible) setHover(hoverRatio);
+      applyView();
       scheduleFills();
     }
 
     function onDurationChange() {
       if (destroyed) return;
       duration = mediaDuration(video);
-      if (!loadedKey) onLoadedMetadata();
-      else { syncLoopDuration(); renderChapters(); scheduleFills(); }
+      if (!loadedKey) { onLoadedMetadata(); return; }
+      clampView();
+      syncLoopDuration();
+      applyView();
+      scheduleFills();
     }
 
     function onTimeUpdate() {
@@ -1548,16 +2659,26 @@
         resumeAt = 0;
         hideResumePill();
       }
+      ensureTimeInView(time);
+      if (shortcutsOpen) updateShortcutsCopyLabel();
       scheduleFills();
       queueSave(false);
     }
 
-    function onProgress() { scheduleFills(); }
+    function onProgress() {
+      scheduleFills();
+      if (statusChip && !statusChip.hidden && video.readyState >= 3) clearStatus();
+    }
     function onPlay() {
       if (loop) {
         loopWrapIfNeeded();
         startLoopTicker();
       }
+      scheduleFills();
+    }
+    function onPlaying() {
+      hideAutoplayPrompt();
+      clearStatus();
       scheduleFills();
     }
     function onSeeking() { lastTime = null; scheduleFills(); }
@@ -1568,22 +2689,31 @@
         // An explicit jump outside the region leaves the loop.
         clearLoop();
       }
+      ensureTimeInView(time);
       scheduleFills();
       queueSave(false);
     }
     function onPause() {
       stopLoopTicker();
+      clearStatus();
       queueSave(true);
       scheduleFills();
     }
     function onEmptied() {
       duration = 0;
       lastTime = null;
-      clearLoop(true);
+      clearLoop(true, false);
+      loopNeedsRestore = true;
       hideHover();
+      clearStatus();
+      hideAutoplayPrompt();
+      viewStart = 0;
+      viewEnd = 0;
+      renderZoomPill();
       renderFills();
     }
     function onEnded() {
+      clearStatus();
       if (loop) {
         try {
           video.currentTime = loop.start;
@@ -1616,36 +2746,232 @@
     }
 
     // ---- Keyboard shortcuts (capture, before Plyr's own L = loop) ----
-    function onKeyDown(event) {
-      if (event.defaultPrevented) return;
-      if (event.altKey || event.ctrlKey || event.metaKey) return;
-      const target = event.target;
-      const tag = target && target.tagName ? target.tagName : '';
-      if (target && target.isContentEditable) return;
-      if (target && target.closest && target.closest('.mwp-tl__loop-handle')) return;
-      if (tag === 'TEXTAREA' || tag === 'SELECT') return;
-      if (tag === 'INPUT' && !(target.matches && target.matches('[data-plyr="seek"]'))) return;
-      if (!mediaDuration(video)) return;
+    function cycleShortcutsFocus(event) {
+      const focusables = shortcutsOverlay.querySelectorAll('button:not([disabled]), [href], [tabindex]:not([tabindex="-1"])');
+      if (!focusables.length) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement;
+      if (event.shiftKey) {
+        if (active === first || !shortcutsOverlay.contains(active)) { event.preventDefault(); last.focus(); }
+      } else if (active === last || !shortcutsOverlay.contains(active)) {
+        event.preventDefault();
+        first.focus();
+      }
+    }
 
+    function updateShortcutsCopyLabel() {
+      if (!shortcutsCopyButton) return;
+      const time = clamp(Number(video.currentTime) || 0, 0, duration || 0);
+      let text = 'Copy link at ' + formatTime(time);
+      if (loop) text += ' · loop ' + formatTime(loop.start) + '–' + formatTime(loop.end);
+      shortcutsCopyButton.textContent = text;
+    }
+
+    function setShortcutsOpen(open) {
+      if (destroyed) return;
+      open = Boolean(open);
+      if (open === shortcutsOpen) return;
+      shortcutsOpen = open;
+      shortcutsOverlay.hidden = !open;
+      container.classList.toggle('mwp-tl-shortcuts-open', open);
+      if (open) {
+        shortcutsPrevFocus = document.activeElement && typeof document.activeElement.focus === 'function'
+          ? document.activeElement : null;
+        updateShortcutsCopyLabel();
+        window.requestAnimationFrame(() => {
+          if (!shortcutsOpen || destroyed) return;
+          try { shortcutsCloseButton.focus({ preventScroll: true }); } catch { try { shortcutsCloseButton.focus(); } catch { /* ignore */ } }
+        });
+      } else {
+        const prev = shortcutsPrevFocus;
+        shortcutsPrevFocus = null;
+        if (prev && prev.focus && document.contains(prev)) {
+          try { prev.focus({ preventScroll: true }); } catch { /* ignore */ }
+        } else {
+          try {
+            const playBtn = container.querySelector('.plyr__control[data-plyr="play"]');
+            if (playBtn) playBtn.focus({ preventScroll: true });
+          } catch { /* ignore */ }
+        }
+      }
+    }
+
+    function shareUrl() {
+      try {
+        const current = new URL(window.location.href);
+        const source = activeSource(video);
+        let url = null;
+        if (source) {
+          const src = new URL(source, current.href);
+          // Watch pages share their own URL; players opened over the library
+          // (modal) point at the file's watch page so the link still works.
+          if (src.origin === current.origin && src.pathname === current.pathname) {
+            url = current;
+          } else if (src.origin === current.origin && src.pathname.indexOf('/files/') === 0) {
+            url = new URL(src.origin + src.pathname);
+          }
+        }
+        if (!url) url = current;
+        url.searchParams.delete('t');
+        url.searchParams.delete('loop');
+        url.hash = '';
+        const total = duration || mediaDuration(video);
+        let time = clamp(Number(video.currentTime) || 0, 0, total || 0);
+        if (loop) time = clamp(time, loop.start, Math.max(loop.start, loop.end - 0.01));
+        url.searchParams.set('t', formatParamSeconds(time));
+        if (loop) url.searchParams.set('loop', formatParamSeconds(loop.start) + ',' + formatParamSeconds(loop.end));
+        return url.toString().replace(/%2C/gi, ',');
+      } catch { return ''; }
+    }
+
+    function legacyCopy(text) {
+      try {
+        const area = document.createElement('textarea');
+        area.value = text;
+        area.setAttribute('readonly', '');
+        area.style.position = 'fixed';
+        area.style.left = '-9999px';
+        area.style.top = '0';
+        area.style.opacity = '0';
+        (document.body || document.documentElement).appendChild(area);
+        area.focus();
+        area.select();
+        const ok = typeof document.execCommand === 'function' && document.execCommand('copy');
+        if (area.parentNode) area.parentNode.removeChild(area);
+        return Boolean(ok);
+      } catch { return false; }
+    }
+
+    function copyText(text) {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        try {
+          return navigator.clipboard.writeText(text)
+            .then(() => true, () => legacyCopy(text))
+            .catch(() => legacyCopy(text));
+        } catch { return Promise.resolve(legacyCopy(text)); }
+      }
+      return Promise.resolve(legacyCopy(text));
+    }
+
+    function copyShareLink(button) {
+      const url = shareUrl();
+      if (!url) { announce('Could not build a share link'); return; }
+      const stamp = formatTime(video.currentTime)
+        + (loop ? ' · loop ' + formatTime(loop.start) + '–' + formatTime(loop.end) : '');
+      copyText(url).then(ok => {
+        if (destroyed) return;
+        announce(ok ? 'Link copied at ' + stamp : 'Copy failed — ' + url, ok ? 3200 : 5000);
+        if (!button) return;
+        if (copyFeedbackTimer) { clearTimeout(copyFeedbackTimer); copyFeedbackTimer = 0; }
+        if (button === shortcutsCopyButton) {
+          shortcutsCopyButton.textContent = ok ? 'Copied!' : 'Copy failed';
+          copyFeedbackTimer = window.setTimeout(() => {
+            copyFeedbackTimer = 0;
+            if (!destroyed) updateShortcutsCopyLabel();
+          }, 1700);
+        } else {
+          button.classList.toggle('is-copied', Boolean(ok));
+          copyFeedbackTimer = window.setTimeout(() => {
+            copyFeedbackTimer = 0;
+            button.classList.remove('is-copied');
+          }, 1700);
+        }
+      }).catch(() => {
+        if (!destroyed) announce('Copy failed — ' + url, 5000);
+      });
+    }
+
+    if (shortcutsCloseButton) listen(shortcutsCloseButton, 'click', () => setShortcutsOpen(false));
+    if (shortcutsDoneButton) listen(shortcutsDoneButton, 'click', () => setShortcutsOpen(false));
+    if (shortcutsCopyButton) listen(shortcutsCopyButton, 'click', event => {
+      event.preventDefault();
+      event.stopPropagation();
+      copyShareLink(shortcutsCopyButton);
+    });
+    listen(shortcutsOverlay, 'click', event => {
+      if (event.target === shortcutsOverlay) setShortcutsOpen(false);
+    });
+    if (linkButton) listen(linkButton, 'click', event => {
+      event.preventDefault();
+      event.stopPropagation();
+      copyShareLink(linkButton);
+    });
+
+    function togglePlayback() {
+      if (video.paused || video.ended) {
+        const played = video.play();
+        if (played && typeof played.catch === 'function') played.catch(() => {});
+      } else {
+        video.pause();
+      }
+    }
+
+    function clickPlayerControl(name) {
+      const button = container.querySelector('.plyr__control[data-plyr="' + name + '"], [data-plyr="' + name + '"]');
+      if (button && !button.disabled) { button.click(); return true; }
+      return false;
+    }
+
+    function nudgeVolume(delta) {
+      const next = clamp(Math.round(((Number(video.volume) || 0) + delta) * 100) / 100, 0, 1);
+      try {
+        video.volume = next;
+        if (next > 0) video.muted = false;
+      } catch { /* ignore */ }
+    }
+
+    function exitPlayerFullscreen() {
+      if (!container.classList.contains('plyr--fullscreen-active')
+        && !container.classList.contains('plyr--fullscreen-fallback')) return false;
+      return clickPlayerControl('fullscreen');
+    }
+
+    function runExternalPlyrKey(key) {
+      switch (key) {
+        case ' ': case 'k': case 'K': togglePlayback(); return true;
+        case 'm': case 'M': video.muted = !video.muted; return true;
+        case 'f': case 'F': return clickPlayerControl('fullscreen');
+        case 'c': case 'C': return clickPlayerControl('captions');
+        case 'ArrowUp': nudgeVolume(0.1); return true;
+        case 'ArrowDown': nudgeVolume(-0.1); return true;
+        case 'ArrowLeft': seekBy(-5); return true;
+        case 'ArrowRight': seekBy(5); return true;
+        case 'Escape': return exitPlayerFullscreen();
+        default:
+          if (/^[0-9]$/.test(key)) {
+            const total = mediaDuration(video);
+            if (total) { seekTo(total * Number(key) / 10); return true; }
+          }
+          return false;
+      }
+    }
+
+    // Shared timeline + loop keys. `external` is true when the page (not the
+    // player) has focus, so Plyr's own keys are emulated as well.
+    function runShortcut(event, external) {
       const key = event.key;
+      const shift = event.shiftKey;
       let handled = true;
       switch (key) {
         case 'j': case 'J': seekBy(-10); break;
         case 'l': case 'L': seekBy(10); break;
         case 'ArrowLeft':
-          if (!event.shiftKey) { handled = false; break; }
-          seekBy(-1);
+          if (shift) seekBy(-1);
+          else if (external) seekBy(-5);
+          else handled = false;
           break;
         case 'ArrowRight':
-          if (!event.shiftKey) { handled = false; break; }
-          seekBy(1);
+          if (shift) seekBy(1);
+          else if (external) seekBy(5);
+          else handled = false;
           break;
         case ',': seekFrame(-1); break;
         case '.': seekFrame(1); break;
         case 'PageUp': seekBy(-30); break;
         case 'PageDown': seekBy(30); break;
-        case 'Home': seekBy(-(Number(video.currentTime) || 0)); break;
-        case 'End': seekBy(mediaDuration(video) - (Number(video.currentTime) || 0)); break;
+        case 'Home': seekTo(0); break;
+        case 'End': seekTo(mediaDuration(video) - 0.05); break;
         case 'a': case 'A': case 'i': case 'I':
           armLoopStart(Number(video.currentTime) || 0);
           break;
@@ -1656,30 +2982,219 @@
           if (loop || loopArmed !== null) clearLoop();
           else handled = false;
           break;
-        default: handled = false;
+        default:
+          handled = external ? runExternalPlyrKey(key) : false;
       }
-      if (!handled) return;
+      return handled;
+    }
+
+    function finishHandledKey(event) {
       event.preventDefault();
       event.stopPropagation();
       if (typeof event.stopImmediatePropagation === 'function') event.stopImmediatePropagation();
     }
 
+    function onKeyDown(event) {
+      if (destroyed) return;
+      if (shortcutsOpen) {
+        if (event.key === 'Escape' || event.key === '?') {
+          finishHandledKey(event);
+          if (!event.repeat) setShortcutsOpen(false);
+          return;
+        }
+        if (event.key === 'Tab') {
+          event.preventDefault();
+          event.stopPropagation();
+          if (typeof event.stopImmediatePropagation === 'function') event.stopImmediatePropagation();
+          cycleShortcutsFocus(event);
+          return;
+        }
+        const inButton = event.target && event.target.closest && event.target.closest('button');
+        if (inButton && (event.key === ' ' || event.key === 'Enter')) {
+          // Let the button's native activation run, but keep Space/Enter from
+          // bubbling out to plyr's page-level key handler.
+          event.stopPropagation();
+          if (typeof event.stopImmediatePropagation === 'function') event.stopImmediatePropagation();
+          return;
+        }
+        if (event.key === 'Shift' || event.key === 'Control' || event.key === 'Alt' || event.key === 'Meta') return;
+        finishHandledKey(event);
+        return;
+      }
+      if (event.defaultPrevented) return;
+      const target = event.target;
+      const tag = target && target.tagName ? target.tagName : '';
+      if (target && target.isContentEditable) return;
+      if (target && target.closest && target.closest('.mwp-tl__loop-handle, .mwp-tl__loop-hit, .mwp-tl__loop-band')) return;
+      if (event.altKey || event.ctrlKey || event.metaKey) return;
+      if (tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (tag === 'INPUT' && !(target.matches && target.matches('[data-plyr="seek"]'))) return;
+      if (event.key === '?' || (event.key === '/' && event.shiftKey)) {
+        finishHandledKey(event);
+        if (!event.repeat) setShortcutsOpen(true);
+        return;
+      }
+      if (!mediaDuration(video)) return;
+      if (!runShortcut(event, false)) return;
+      finishHandledKey(event);
+    }
+
+    // Entry point for page-level (outside the player) key presses when this is
+    // the single visible watch player.
+    function handleExternalKey(event) {
+      if (destroyed || !event || event.defaultPrevented) return false;
+      if (event.altKey || event.ctrlKey || event.metaKey) return false;
+      if (shortcutsOpen) {
+        if (event.key === 'Escape' || event.key === '?') {
+          if (!event.repeat) setShortcutsOpen(false);
+          finishHandledKey(event);
+          return true;
+        }
+        if (event.key === 'Tab') {
+          event.preventDefault();
+          event.stopPropagation();
+          if (typeof event.stopImmediatePropagation === 'function') event.stopImmediatePropagation();
+          cycleShortcutsFocus(event);
+          return true;
+        }
+        return false;
+      }
+      const target = event.target;
+      if (target && (target.isContentEditable
+        || (target.closest && target.closest('input, textarea, select, button, a, [role="textbox"], [contenteditable="true"]')))) return false;
+      const key = event.key;
+      if (!event.isComposing && (key === '?' || (key === '/' && event.shiftKey))) {
+        if (!event.repeat) setShortcutsOpen(true);
+        finishHandledKey(event);
+        return true;
+      }
+      if (!mediaDuration(video)) return false;
+      if (!runShortcut(event, true)) return false;
+      finishHandledKey(event);
+      return true;
+    }
+
+    // ---- Zoom interactions (Ctrl/⌘ + wheel, two-finger pinch) ----
+    function onZoomWheel(event) {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
+      const total = duration || mediaDuration(video);
+      if (!total) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const rect = progress.getBoundingClientRect();
+      if (!rect.width) return;
+      const ratio = clamp((event.clientX - rect.left) / rect.width, 0, 1);
+      const anchor = ratioToTime(ratio);
+      const delta = Math.abs(event.deltaY) >= Math.abs(event.deltaX) ? event.deltaY : event.deltaX;
+      if (!delta) return;
+      setZoomFactor(zoomFactor() * Math.exp(-delta * 0.0022), anchor);
+    }
+
+    function pinchDistance(touches) {
+      const a = touches[0];
+      const b = touches[1];
+      const dx = a.clientX - b.clientX;
+      const dy = a.clientY - b.clientY;
+      return Math.sqrt(dx * dx + dy * dy) || 1;
+    }
+
+    function onPinchStart(event) {
+      if (!event.touches || event.touches.length !== 2) return;
+      const total = duration || mediaDuration(video);
+      if (!total) return;
+      const rect = progress.getBoundingClientRect();
+      if (!rect.width) return;
+      event.preventDefault();
+      event.stopPropagation();
+      hideHover();
+      scrubbing = false;
+      pointerInside = false;
+      progress.classList.remove('is-scrubbing');
+      const midX = (event.touches[0].clientX + event.touches[1].clientX) / 2;
+      const ratio = clamp((midX - rect.left) / rect.width, 0, 1);
+      pinch = {
+        dist: pinchDistance(event.touches),
+        factor: zoomFactor(),
+        anchor: ratioToTime(ratio),
+        ratio,
+      };
+      progress.classList.add('is-pinching');
+    }
+
+    function onPinchMove(event) {
+      if (!pinch || !event.touches || event.touches.length !== 2) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const dist = pinchDistance(event.touches);
+      const wanted = pinch.factor * (dist / pinch.dist);
+      setZoomWithRatio(wanted, pinch.anchor, pinch.ratio);
+    }
+
+    function onPinchEnd(event) {
+      if (!pinch) return;
+      if (event.touches && event.touches.length >= 2) return;
+      pinch = null;
+      progress.classList.remove('is-pinching');
+    }
+
+    // Plyr computes seek time as `seek-value / max * duration`. With a zoomed
+    // view the range's min/max are the visible slice, so rewrite seek-value
+    // (capture phase, before Plyr's own input handler) to land on the right
+    // absolute time.
+    function onSeekInputCapture(event) {
+      if (!event || event.target !== input) return;
+      const max = Number(input.max);
+      if (!Number.isFinite(max) || max <= 0) return;
+      const value = Number(input.value);
+      if (!Number.isFinite(value)) return;
+      const min = Number(input.min) || 0;
+      if (min <= 0.0001 && Math.abs(max - 100) <= 0.001) {
+        // Full view: native full-width mapping already matches; drop any
+        // stale pre-zoom seek-value left by Plyr's mousemove tracker.
+        if (input.hasAttribute('seek-value')) input.removeAttribute('seek-value');
+        return;
+      }
+      const corrected = clamp(value * max / 100, 0, max);
+      input.setAttribute('seek-value', String(corrected));
+    }
+
     // ---- Wiring ----
     const passive = { passive: true };
+    installPlayGuard();
     listen(video, 'loadedmetadata', onLoadedMetadata);
     listen(video, 'durationchange', onDurationChange);
     listen(video, 'timeupdate', onTimeUpdate);
     listen(video, 'progress', onProgress);
     listen(video, 'play', onPlay);
-    listen(video, 'playing', onProgress);
+    listen(video, 'playing', onPlaying);
+    listen(video, 'waiting', onWaiting);
+    listen(video, 'stalled', onStalled);
+    listen(video, 'canplay', clearStatus);
     listen(video, 'seeking', onSeeking);
     listen(video, 'seeked', onSeeked);
     listen(video, 'pause', onPause);
     listen(video, 'ended', onEnded);
     listen(video, 'emptied', onEmptied);
+    listen(video, 'ratechange', onRateChange);
+    listen(video, 'error', clearStatus);
     listen(video, 'destroyed', () => teardown());
+    listen(input, 'input', onSeekInputCapture, true);
     listen(input, 'input', scheduleFills);
     listen(input, 'change', scheduleFills);
+
+    listen(progress, 'wheel', onZoomWheel, { passive: false });
+    listen(progress, 'touchstart', onPinchStart, { passive: false });
+    listen(progress, 'touchmove', onPinchMove, { passive: false });
+    listen(progress, 'touchend', onPinchEnd);
+    listen(progress, 'touchcancel', onPinchEnd);
+    listen(zoomPill, 'click', event => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (zoomFactor() > 1.04) {
+        resetView();
+        announce('Timeline zoom reset', 1600);
+      }
+    });
 
     listen(progress, 'pointerenter', onPointerEnter, passive);
     listen(progress, 'pointermove', onPointerMove, passive);
@@ -1690,11 +3205,15 @@
     listen(window, 'pointermove', onWindowLoopMove, passive);
     listen(window, 'pointerup', finishLoopDrag, passive);
     listen(window, 'pointercancel', finishLoopDrag, passive);
+    listen(window, 'pointerup', finishLoopBandDrag, passive);
+    listen(window, 'pointercancel', finishLoopBandDrag, passive);
     listen(window, 'blur', () => {
       scrubbing = false;
       pointerInside = false;
-      progress.classList.remove('is-scrubbing');
+      pinch = null;
+      progress.classList.remove('is-scrubbing', 'is-pinching');
       finishLoopDrag();
+      finishLoopBandDrag();
       hideHover();
     });
     listen(container, 'keydown', onKeyDown, true);
@@ -1717,14 +3236,23 @@
       if (rafFill) { window.cancelAnimationFrame(rafFill); rafFill = 0; }
       if (saveTimer) { clearTimeout(saveTimer); saveTimer = 0; }
       if (toastTimer) { clearTimeout(toastTimer); toastTimer = 0; }
+      if (copyFeedbackTimer) { clearTimeout(copyFeedbackTimer); copyFeedbackTimer = 0; }
+      if (captureTimer) { clearTimeout(captureTimer); captureTimer = 0; }
+      if (bufferingTimer) { clearTimeout(bufferingTimer); bufferingTimer = 0; }
       stopLoopTicker();
       loop = null;
       loopArmed = null;
       loopDragging = null;
+      loopBandDrag = null;
       loopTipFor = null;
+      pinch = null;
+      shortcutsOpen = false;
       generation++;
-      inFlight = null;
+      if (activeRequest) activeRequest.cancelled = true;
+      activeRequest = null;
+      activeStage = '';
       desired = null;
+      removePlayGuard();
       cleanups.splice(0).forEach(off => { try { off(); } catch { /* noop */ } });
       previewCache.clear();
       if (probe) {
@@ -1736,22 +3264,86 @@
         if (probe.parentNode) probe.parentNode.removeChild(probe);
         probe = null;
       }
-      if (surface.parentNode) surface.parentNode.removeChild(surface);
-      if (preview.parentNode) preview.parentNode.removeChild(preview);
-      if (chaptersBox.parentNode) chaptersBox.parentNode.removeChild(chaptersBox);
-      if (loopLayer.parentNode) loopLayer.parentNode.removeChild(loopLayer);
-      if (loopTip.parentNode) loopTip.parentNode.removeChild(loopTip);
-      if (loopButton && loopButton.parentNode) loopButton.parentNode.removeChild(loopButton);
-      if (loopToast.parentNode) loopToast.parentNode.removeChild(loopToast);
-      if (resumePill && resumePill.parentNode) resumePill.parentNode.removeChild(resumePill);
-      progress.classList.remove('mwp-tl', 'is-hovering', 'is-scrubbing', 'has-loop', 'is-loop-dragging');
+      [surface, preview, loopBand, chaptersBox, loopLayer, loopTip, zoomPill, loopToast,
+        resumePill, statusChip, autoplayPrompt, shortcutsOverlay, linkButton, loopButton,
+        speedButton].forEach(node => {
+        if (node && node.parentNode) node.parentNode.removeChild(node);
+      });
+      progress.classList.remove('mwp-tl', 'is-hovering', 'is-scrubbing', 'has-loop',
+        'is-loop-dragging', 'is-band-dragging', 'is-close', 'is-pinching');
+      container.classList.remove('mwp-tl-shortcuts-open');
       delete progress.dataset.mwpTimeline;
       containerControllers.delete(container);
+      standaloneControllers.delete(controller);
+      if (lastStandaloneController === controller) lastStandaloneController = null;
     }
 
-    const controller = { teardown };
+    function controllerVisible() {
+      if (destroyed || !container.isConnected) return false;
+      try {
+        if (container.closest('[hidden], [aria-hidden="true"]')) return false;
+        const rect = container.getBoundingClientRect();
+        if (rect.width < 8 || rect.height < 8) return false;
+        if (typeof window.getComputedStyle === 'function') {
+          let node = container;
+          for (let depth = 0; node && node.nodeType === 1 && depth < 8; depth++, node = node.parentElement) {
+            const style = window.getComputedStyle(node);
+            if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') return false;
+          }
+        }
+        return true;
+      } catch { return false; }
+    }
+
+    const controller = {
+      teardown,
+      isAlive: () => !destroyed && container.isConnected,
+      isVisible: controllerVisible,
+      handleExternalKey,
+    };
     containerControllers.set(container, controller);
+    if (canPersist) {
+      standaloneControllers.add(controller);
+      lastStandaloneController = controller;
+      installGlobalKeys();
+    }
     return controller;
+  }
+
+  // ---------------------------------------------------------------------
+  // Page-level shortcuts: active only when exactly one watch player is on
+  // screen and the key press started outside every player.
+  // ---------------------------------------------------------------------
+  function activeStandaloneController() {
+    let found = null;
+    let count = 0;
+    standaloneControllers.forEach(controller => {
+      if (count > 1) return;
+      let alive = false;
+      let visible = false;
+      try {
+        alive = controller.isAlive();
+        visible = alive && controller.isVisible();
+      } catch { alive = false; visible = false; }
+      if (!alive || !visible) return;
+      count++;
+      found = controller;
+    });
+    return count === 1 ? found : null;
+  }
+
+  function installGlobalKeys() {
+    if (globalKeysInstalled || typeof document === 'undefined') return;
+    globalKeysInstalled = true;
+    document.addEventListener('keydown', event => {
+      if (event.defaultPrevented) return;
+      if (event.altKey || event.ctrlKey || event.metaKey) return;
+      const target = event.target;
+      if (target && target.closest && target.closest('.plyr, .mwp-tl-shortcuts')) return;
+      const controller = activeStandaloneController();
+      if (!controller || typeof controller.handleExternalKey !== 'function') return;
+      controller.handleExternalKey(event);
+    }, true);
   }
 
   // ---------------------------------------------------------------------
