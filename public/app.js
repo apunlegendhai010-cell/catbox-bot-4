@@ -1333,6 +1333,9 @@
           tooltips: { controls: true, seek: true },
           invertTime: false,
         });
+        // Shared timeline layer: buffered spans, hover frame previews, chapter
+        // ticks, resume prompt and J/L/Shift+arrow/PgUp/PgDn shortcuts.
+        if (window.MewTimeline) window.MewTimeline.attach(video);
       } catch { /* keep native controls */ }
     });
   }
